@@ -178,11 +178,10 @@ fn main() {
             servicio_windows::ejecutar();
             return;
         }
-        // Doble clic o ejecución normal: instalarse como servicio y cerrarse.
-        // Si trae token de registro, registrarse antes de crear el servicio.
-        if args.len() > 1 || std::env::var("FARANT_TOKEN_REGISTRO").is_ok() || leer_config().is_none() && args.len() > 1 {
-            tokio::runtime::Runtime::new().unwrap().block_on(registrar_si_hace_falta());
-        }
+        // Doble clic o ejecución normal: registrarse si aún no hay
+        // configuración (el token puede venir incrustado en la descarga),
+        // instalarse como servicio y cerrarse.
+        tokio::runtime::Runtime::new().unwrap().block_on(registrar_si_hace_falta());
         instalar_servicio_windows();
         return;
     }
@@ -225,11 +224,35 @@ fn instalar_servicio_systemd() {
     }
 }
 
+fn token_incrustado() -> Option<String> {
+    // El enlace de descarga sirve el ejecutable con el token de registro
+    // añadido al final del archivo, tras esta marca. Así el cliente solo
+    // descarga y hace doble clic, sin copiar ningún token.
+    let exe = std::env::current_exe().ok()?;
+    let datos = std::fs::read(exe).ok()?;
+    let cola = &datos[datos.len().saturating_sub(4096)..];
+    let marca: &[u8] = b"\nFARANT_TOKEN_REGISTRO=";
+    let pos = cola.windows(marca.len()).rposition(|v| v == marca)?;
+    let resto = &cola[pos + marca.len()..];
+    let fin = resto.iter().position(|b| *b == b'\n').unwrap_or(resto.len());
+    let token = std::str::from_utf8(&resto[..fin]).ok()?.trim().to_string();
+    // Formato uuid.uuid: descarta la marca literal que lleva el propio código.
+    let partes: Vec<&str> = token.split('.').collect();
+    let es_uuid = |t: &str| t.len() == 36 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    if partes.len() == 2 && partes.iter().all(|t| es_uuid(t)) { Some(token) } else { None }
+}
+
+fn token_registro_disponible() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.get(1).filter(|a| *a != "--servicio").cloned()
+        .or_else(|| std::env::var("FARANT_TOKEN_REGISTRO").ok())
+        .or_else(token_incrustado)
+}
+
 async fn registrar_si_hace_falta() {
     if leer_config().is_some() { return; }
-    let args: Vec<String> = std::env::args().collect();
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
-    if let Some(token) = args.get(1).cloned().or_else(|| std::env::var("FARANT_TOKEN_REGISTRO").ok()) {
+    if let Some(token) = token_registro_disponible() {
         let cliente = reqwest::Client::new();
         if let Ok(cfg) = registrar(&cliente, &servidor, &token).await {
             guardar_config(&cfg);
@@ -239,7 +262,6 @@ async fn registrar_si_hace_falta() {
 }
 
 async fn ejecutar_agente() {
-    let args: Vec<String> = std::env::args().collect();
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     let cliente = reqwest::Client::new();
 
@@ -248,8 +270,7 @@ async fn ejecutar_agente() {
     let cfg = match leer_config() {
         Some(cfg) => cfg,
         None => {
-            let token_registro = args.get(1).cloned()
-                .or_else(|| std::env::var("FARANT_TOKEN_REGISTRO").ok())
+            let token_registro = token_registro_disponible()
                 .unwrap_or_else(|| {
                     eprintln!("Uso: farant-agent <token-de-registro>");
                     std::process::exit(2);
