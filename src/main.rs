@@ -622,6 +622,42 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                 })).send().await;
             println!("Lista de procesos enviada en {} ms.", t0.elapsed().as_millis());
         }
+        Some("monitoring_history") => {
+            // Task: histórico de la última hora desde el SQLite local,
+            // agrupado por minuto. Se responde de forma asíncrona con
+            // el mismo task_id para que el centro lo conecte con la
+            // petición API del usuario que lo pidió.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60);
+                let desde = (chrono::Utc::now()
+                    - chrono::Duration::minutes(minutos)).to_rfc3339();
+                let mut series = serde_json::json!({"cpu": [], "ram": [], "disco": []});
+                if let Ok(mut stmt) = bd.prepare(
+                    "SELECT substr(fecha,1,16) AS minuto, avg(cpu), avg(ram), avg(disco) \
+                     FROM metricas WHERE fecha >= ?1 GROUP BY minuto ORDER BY minuto") {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde], |f| {
+                        Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
+                            f.get::<_, f64>(2)?, f.get::<_, f64>(3)?))
+                    }) {
+                        for fila in filas.flatten() {
+                            let (minuto, cpu, ram, disco) = fila;
+                            let redondea = |v: f64| (v * 10.0).round() / 10.0;
+                            series["cpu"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": minuto, "valor": redondea(cpu)}));
+                            series["ram"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": minuto, "valor": redondea(ram)}));
+                            series["disco"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": minuto, "valor": redondea(disco)}));
+                        }
+                    }
+                }
+                println!("Task monitoring_history {task_id}: respondiendo con el histórico de {minutos} minutos.");
+                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
+                    .json(&serde_json::json!({
+                        "token": cfg.token, "task_id": task_id, "resultado": series
+                    })).send().await;
+            }
+        }
         Some("monitorizar_procesos") => {
             if let Some(lista) = comando.get("servicios") {
                 if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
