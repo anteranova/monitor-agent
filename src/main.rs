@@ -1,6 +1,8 @@
 // Agente de Farant: se conecta con el token de registro firmado y espera
 // a que el usuario configure el servidor en el panel; entonces recibe el
-// token definitivo, lo guarda y cada 10 segundos envía consumos.
+// token definitivo, lo guarda, mantiene una petición HTTPS persistente
+// de escucha para recibir comandos al instante y cada 10 segundos envía
+// consumos.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -524,7 +526,17 @@ async fn ejecutar_agente() {
         }
     };
 
-    // 2) Bucle de monitorización cada 10 segundos. Los servicios a
+    // 2) Petición HTTPS persistente de escucha: siempre hay una petición
+    //    abierta al centro esperando comandos (símil Socket.IO en modo
+    //    polling). Los comandos llegan al bucle principal por un canal.
+    let (tx_comandos, mut rx_comandos) =
+        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    {
+        let cfg_escucha = cfg.clone();
+        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await });
+    }
+
+    // 3) Bucle de monitorización cada 10 segundos. Los servicios a
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
     let bd = abrir_bd();
     let mut servicios = cargar_servicios(&bd);
@@ -537,63 +549,141 @@ async fn ejecutar_agente() {
     sistema.refresh_cpu_usage();
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    println!("Farant Agent {VERSION} en marcha. Enviando consumos cada 10 segundos.");
-    let mut enviar_procesos = false;
+    println!("Farant Agent {VERSION} en marcha. Escucha persistente activa; enviando consumos cada 10 segundos.");
+    let mut intervalo = tokio::time::interval(std::time::Duration::from_secs(10));
     loop {
-        let (cpu, ram, disco) = medir(&mut sistema, &discos);
-        sistema.refresh_processes(ProcessesToUpdate::All, true);
-        let fecha = chrono::Utc::now().to_rfc3339();
-        let _ = bd.execute(
-            "INSERT INTO metricas (fecha, cpu, ram, disco) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![fecha, cpu, ram, disco],
-        );
-        let datos_servicios = medir_servicios(&sistema, &usuarios, &bd, &servicios, &fecha);
-        let mut cuerpo = serde_json::json!({
-            "token": cfg.token,
-            "version": VERSION,
-            "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
-                          "ram": (ram * 10.0).round() / 10.0,
-                          "disco": (disco * 10.0).round() / 10.0 },
-            "servicios": datos_servicios
-        });
-        if enviar_procesos {
-            cuerpo["procesos"] = listar_procesos(&sistema, &usuarios);
-            enviar_procesos = false;
+        tokio::select! {
+            _ = intervalo.tick() => {
+                enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
+                                &mut servicios, None).await;
+            }
+            Some(comando) = rx_comandos.recv() => {
+                procesar_comando(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
+                                 &mut servicios, &comando).await;
+            }
         }
-        let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
-            .json(&cuerpo).send().await;
+    }
+}
+
+// Mantiene siempre abierta la petición de escucha: el centro la retiene
+// hasta 55 s o hasta que haya un comando. Al responder, reconecta al
+// instante; solo espera si hay un error de red o rechazo.
+async fn escucha_persistente(cfg: Config,
+                             tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) {
+    let cliente = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(75))
+        .build().unwrap_or_else(|_| reqwest::Client::new());
+    loop {
+        println!("Petición persistente de escucha abierta con el centro.");
+        let envio = cliente.post(format!("{}/api/agente/escucha", cfg.servidor))
+            .json(&serde_json::json!({ "token": cfg.token, "version": VERSION }))
+            .send().await;
         match envio {
             Ok(resp) if resp.status().is_success() => {
-                println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
                 if let Ok(datos) = resp.json::<serde_json::Value>().await {
                     if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
                         for comando in comandos {
-                            match comando.get("tipo").and_then(|t| t.as_str()) {
-                                Some("listar_procesos") => {
-                                    // Se responde en el siguiente ciclo, ya con
-                                    // el consumo de cada proceso medido.
-                                    enviar_procesos = true;
-                                    println!("Comando recibido: listar procesos.");
-                                }
-                                Some("monitorizar_procesos") => {
-                                    if let Some(lista) = comando.get("servicios") {
-                                        if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
-                                            if nuevos != servicios {
-                                                guardar_servicios(&bd, &nuevos);
-                                                servicios = nuevos;
-                                            }
-                                        }
+                            let _ = tx.send(comando.clone());
+                        }
+                    }
+                }
+                // Reconexión inmediata, sin espera.
+            }
+            Ok(resp) => {
+                eprintln!("La escucha persistente fue rechazada ({}). Reintentando…", resp.status());
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+            Err(e) => {
+                eprintln!("Escucha persistente interrumpida: {e}. Reintentando…");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
+                          sistema: &mut System, usuarios: &Users, discos: &Disks,
+                          servicios: &mut Vec<ServicioMonitorizado>,
+                          comando: &serde_json::Value) {
+    match comando.get("tipo").and_then(|t| t.as_str()) {
+        Some("listar_procesos") => {
+            // Respuesta inmediata por el canal de datos, sin esperar al
+            // ciclo de métricas.
+            println!("Comando recibido por la escucha: listar procesos. Respondiendo al instante.");
+            let t0 = std::time::Instant::now();
+            sistema.refresh_cpu_usage();
+            sistema.refresh_processes(ProcessesToUpdate::All, true);
+            let procesos = listar_procesos(sistema, usuarios);
+            // Respuesta ligera: solo la lista, sin medir servicios ni
+            // historicos, para que llegue lo antes posible.
+            let _ = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
+                .json(&serde_json::json!({
+                    "token": cfg.token, "version": VERSION, "procesos": procesos
+                })).send().await;
+            println!("Lista de procesos enviada en {} ms.", t0.elapsed().as_millis());
+        }
+        Some("monitorizar_procesos") => {
+            if let Some(lista) = comando.get("servicios") {
+                if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
+                    if nuevos != *servicios {
+                        guardar_servicios(bd, &nuevos);
+                        *servicios = nuevos;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
+                         sistema: &mut System, usuarios: &Users, discos: &Disks,
+                         servicios: &mut Vec<ServicioMonitorizado>,
+                         procesos: Option<serde_json::Value>) {
+    let (cpu, ram, disco) = medir(sistema, discos);
+    sistema.refresh_processes(ProcessesToUpdate::All, true);
+    let fecha = chrono::Utc::now().to_rfc3339();
+    let _ = bd.execute(
+        "INSERT INTO metricas (fecha, cpu, ram, disco) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![fecha, cpu, ram, disco],
+    );
+    let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
+    let mut cuerpo = serde_json::json!({
+        "token": cfg.token,
+        "version": VERSION,
+        "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
+                      "ram": (ram * 10.0).round() / 10.0,
+                      "disco": (disco * 10.0).round() / 10.0 },
+        "servicios": datos_servicios
+    });
+    if let Some(procesos) = procesos {
+        cuerpo["procesos"] = procesos;
+    }
+    let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
+        .json(&cuerpo).send().await;
+    match envio {
+        Ok(resp) if resp.status().is_success() => {
+            println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
+            // Compatibilidad: si el centro entrega comandos en la
+            // respuesta de datos (agente sin escucha), se procesan igual.
+            if let Ok(datos) = resp.json::<serde_json::Value>().await {
+                if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
+                    for comando in comandos.clone() {
+                        if comando.get("tipo").and_then(|t| t.as_str()) == Some("monitorizar_procesos") {
+                            if let Some(lista) = comando.get("servicios") {
+                                if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
+                                    if nuevos != *servicios {
+                                        guardar_servicios(bd, &nuevos);
+                                        *servicios = nuevos;
                                     }
                                 }
-                                _ => {}
                             }
                         }
                     }
                 }
             }
-            Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
-            Err(e) => eprintln!("Sin conexión con el centro: {e}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
+        Err(e) => eprintln!("Sin conexión con el centro: {e}"),
     }
 }
