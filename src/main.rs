@@ -3,7 +3,7 @@
 // El histórico se guarda en un SQLite local. Windows y Linux.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, ProcessesToUpdate, System, Users};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVIDOR_DEFECTO: &str = "https://farant.davsanco.es";
@@ -58,7 +58,23 @@ fn abrir_bd() -> rusqlite::Connection {
             ram REAL NOT NULL,
             disco REAL NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_metricas_fecha ON metricas(fecha);",
+        CREATE INDEX IF NOT EXISTS idx_metricas_fecha ON metricas(fecha);
+        CREATE TABLE IF NOT EXISTS servicios_monitorizados (
+            id TEXT PRIMARY KEY,
+            nombre TEXT NOT NULL,
+            exe TEXT NOT NULL DEFAULT '',
+            usuario TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS servicios_historico (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            servicio_id TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            cpu REAL NOT NULL,
+            ram_mb REAL NOT NULL,
+            instancias INTEGER NOT NULL,
+            estado TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_servicios_historico ON servicios_historico(servicio_id, fecha);",
     ).expect("no se pudo crear la tabla de métricas");
     bd
 }
@@ -261,6 +277,114 @@ async fn registrar_si_hace_falta() {
     }
 }
 
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct ServicioMonitorizado {
+    id: String,
+    nombre: String,
+    #[serde(default)]
+    exe: String,
+    #[serde(default)]
+    usuario: String,
+}
+
+fn cargar_servicios(bd: &rusqlite::Connection) -> Vec<ServicioMonitorizado> {
+    let mut stmt = match bd.prepare("SELECT id, nombre, exe, usuario FROM servicios_monitorizados ORDER BY nombre") {
+        Ok(s) => s, Err(_) => return Vec::new(),
+    };
+    let filas = stmt.query_map([], |f| Ok(ServicioMonitorizado {
+        id: f.get(0)?, nombre: f.get(1)?, exe: f.get(2)?, usuario: f.get(3)?,
+    }));
+    match filas { Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() }
+}
+
+fn guardar_servicios(bd: &rusqlite::Connection, servicios: &[ServicioMonitorizado]) {
+    let _ = bd.execute("DELETE FROM servicios_monitorizados", []);
+    for sv in servicios {
+        let _ = bd.execute(
+            "INSERT OR REPLACE INTO servicios_monitorizados (id, nombre, exe, usuario) VALUES (?1,?2,?3,?4)",
+            rusqlite::params![sv.id, sv.nombre, sv.exe, sv.usuario]);
+    }
+    println!("Servicios a monitorizar actualizados: {}", servicios.len());
+}
+
+fn usuario_de(usuarios: &Users, proceso: &sysinfo::Process) -> String {
+    proceso.user_id()
+        .and_then(|uid| usuarios.get_user_by_id(uid))
+        .map(|u| u.name().to_string())
+        .unwrap_or_default()
+}
+
+fn listar_procesos(sistema: &System, usuarios: &Users) -> serde_json::Value {
+    let mut lista: Vec<serde_json::Value> = sistema.processes().values().filter(|pr| pr.thread_kind().is_none()).map(|pr| {
+        serde_json::json!({
+            "pid": pr.pid().as_u32(),
+            "nombre": pr.name().to_string_lossy(),
+            "usuario": usuario_de(usuarios, pr),
+            "exe": pr.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default(),
+            "cpu": (pr.cpu_usage() * 10.0).round() / 10.0,
+            "ram_mb": (pr.memory() as f64 / 1048576.0 * 10.0).round() / 10.0
+        })
+    }).collect();
+    lista.sort_by(|a, b| b["cpu"].as_f64().unwrap_or(0.0)
+        .partial_cmp(&a["cpu"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
+    lista.truncate(2000);
+    serde_json::Value::Array(lista)
+}
+
+fn coincide(sv: &ServicioMonitorizado, nombre: &str, exe: &str, usuario: &str) -> bool {
+    // Identidad estable nombre+exe+usuario (no pid): si un campo no se pudo
+    // leer en alguna de las dos partes, no descarta la coincidencia.
+    if !sv.nombre.eq_ignore_ascii_case(nombre) { return false; }
+    if !sv.exe.is_empty() && !exe.is_empty() && !sv.exe.eq_ignore_ascii_case(exe) { return false; }
+    if !sv.usuario.is_empty() && !usuario.is_empty() && !sv.usuario.eq_ignore_ascii_case(usuario) { return false; }
+    true
+}
+
+fn medir_servicios(sistema: &System, usuarios: &Users, bd: &rusqlite::Connection,
+                   servicios: &[ServicioMonitorizado], fecha: &str) -> serde_json::Value {
+    let mut salida = Vec::new();
+    for sv in servicios {
+        let (mut cpu, mut ram_mb, mut instancias) = (0.0f64, 0.0f64, 0i64);
+        for pr in sistema.processes().values().filter(|pr| pr.thread_kind().is_none()) {
+            let nombre = pr.name().to_string_lossy().to_string();
+            let exe = pr.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            let usuario = usuario_de(usuarios, pr);
+            if coincide(sv, &nombre, &exe, &usuario) {
+                cpu += pr.cpu_usage() as f64;
+                ram_mb += pr.memory() as f64 / 1048576.0;
+                instancias += 1;
+            }
+        }
+        let estado = if instancias > 0 { "activo" } else { "detenido" };
+        let cpu = (cpu * 10.0).round() / 10.0;
+        let ram_mb = (ram_mb * 10.0).round() / 10.0;
+        let _ = bd.execute(
+            "INSERT INTO servicios_historico (servicio_id, fecha, cpu, ram_mb, instancias, estado) VALUES (?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![sv.id, fecha, cpu, ram_mb, instancias, estado]);
+        // Serie de la última hora agrupada por minuto, desde el SQLite local.
+        let mut historico = Vec::new();
+        if let Ok(mut stmt) = bd.prepare(
+            "SELECT substr(fecha,1,16) AS minuto, avg(cpu), avg(ram_mb) FROM servicios_historico \
+             WHERE servicio_id=?1 AND fecha >= datetime('now','-1 hour') \
+             GROUP BY minuto ORDER BY minuto") {
+            if let Ok(filas) = stmt.query_map(rusqlite::params![sv.id], |f| {
+                Ok(serde_json::json!({"fecha": f.get::<_, String>(0)?,
+                    "cpu": (f.get::<_, f64>(1)? * 10.0).round() / 10.0,
+                    "ram_mb": (f.get::<_, f64>(2)? * 10.0).round() / 10.0}))
+            }) {
+                historico = filas.filter_map(|r| r.ok()).collect();
+            }
+        }
+        salida.push(serde_json::json!({
+            "id": sv.id, "nombre": sv.nombre, "exe": sv.exe, "usuario": sv.usuario,
+            "estado": estado, "cpu": cpu, "ram_mb": ram_mb,
+            "instancias": instancias, "historico": historico
+        }));
+    }
+    serde_json::Value::Array(salida)
+}
+
 async fn ejecutar_agente() {
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     let cliente = reqwest::Client::new();
@@ -287,32 +411,72 @@ async fn ejecutar_agente() {
         }
     };
 
-    // 2) Bucle de monitorización cada 10 segundos.
+    // 2) Bucle de monitorización cada 10 segundos. Los servicios a
+    //    monitorizar se recuerdan en el SQLite local entre reinicios.
     let bd = abrir_bd();
+    let mut servicios = cargar_servicios(&bd);
+    if !servicios.is_empty() {
+        println!("Recordados {} servicios a monitorizar desde el histórico local.", servicios.len());
+    }
     let mut sistema = System::new_all();
+    let usuarios = Users::new_with_refreshed_list();
     let discos = Disks::new_with_refreshed_list();
     sistema.refresh_cpu_usage();
+    sistema.refresh_processes(ProcessesToUpdate::All, true);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     println!("Farant Agent {VERSION} en marcha. Enviando consumos cada 10 segundos.");
+    let mut enviar_procesos = false;
     loop {
         let (cpu, ram, disco) = medir(&mut sistema, &discos);
+        sistema.refresh_processes(ProcessesToUpdate::All, true);
         let fecha = chrono::Utc::now().to_rfc3339();
         let _ = bd.execute(
             "INSERT INTO metricas (fecha, cpu, ram, disco) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![fecha, cpu, ram, disco],
         );
+        let datos_servicios = medir_servicios(&sistema, &usuarios, &bd, &servicios, &fecha);
+        let mut cuerpo = serde_json::json!({
+            "token": cfg.token,
+            "version": VERSION,
+            "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
+                          "ram": (ram * 10.0).round() / 10.0,
+                          "disco": (disco * 10.0).round() / 10.0 },
+            "servicios": datos_servicios
+        });
+        if enviar_procesos {
+            cuerpo["procesos"] = listar_procesos(&sistema, &usuarios);
+            enviar_procesos = false;
+        }
         let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
-            .json(&serde_json::json!({
-                "token": cfg.token,
-                "version": VERSION,
-                "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
-                              "ram": (ram * 10.0).round() / 10.0,
-                              "disco": (disco * 10.0).round() / 10.0 }
-            }))
-            .send().await;
+            .json(&cuerpo).send().await;
         match envio {
             Ok(resp) if resp.status().is_success() => {
                 println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
+                if let Ok(datos) = resp.json::<serde_json::Value>().await {
+                    if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
+                        for comando in comandos {
+                            match comando.get("tipo").and_then(|t| t.as_str()) {
+                                Some("listar_procesos") => {
+                                    // Se responde en el siguiente ciclo, ya con
+                                    // el consumo de cada proceso medido.
+                                    enviar_procesos = true;
+                                    println!("Comando recibido: listar procesos.");
+                                }
+                                Some("monitorizar_procesos") => {
+                                    if let Some(lista) = comando.get("servicios") {
+                                        if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
+                                            if nuevos != servicios {
+                                                guardar_servicios(&bd, &nuevos);
+                                                servicios = nuevos;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
             Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
             Err(e) => eprintln!("Sin conexión con el centro: {e}"),
