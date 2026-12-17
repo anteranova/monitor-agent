@@ -473,24 +473,10 @@ fn medir_servicios(sistema: &System, usuarios: &Users, bd: &rusqlite::Connection
         let _ = bd.execute(
             "INSERT INTO servicios_historico (servicio_id, fecha, cpu, ram_mb, instancias, estado) VALUES (?1,?2,?3,?4,?5,?6)",
             rusqlite::params![sv.id, fecha, cpu, ram_mb, instancias, estado]);
-        // Serie de la última hora agrupada por minuto, desde el SQLite local.
-        let mut historico = Vec::new();
-        if let Ok(mut stmt) = bd.prepare(
-            "SELECT substr(fecha,1,16) AS minuto, avg(cpu), avg(ram_mb) FROM servicios_historico \
-             WHERE servicio_id=?1 AND fecha >= datetime('now','-1 hour') \
-             GROUP BY minuto ORDER BY minuto") {
-            if let Ok(filas) = stmt.query_map(rusqlite::params![sv.id], |f| {
-                Ok(serde_json::json!({"fecha": f.get::<_, String>(0)?,
-                    "cpu": (f.get::<_, f64>(1)? * 10.0).round() / 10.0,
-                    "ram_mb": (f.get::<_, f64>(2)? * 10.0).round() / 10.0}))
-            }) {
-                historico = filas.filter_map(|r| r.ok()).collect();
-            }
-        }
         salida.push(serde_json::json!({
             "id": sv.id, "nombre": sv.nombre, "exe": sv.exe, "usuario": sv.usuario,
             "estado": estado, "cpu": cpu, "ram_mb": ram_mb,
-            "instancias": instancias, "historico": historico
+            "instancias": instancias
         }));
     }
     serde_json::Value::Array(salida)
@@ -658,6 +644,47 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     }
                 }
                 println!("Task monitoring_history {task_id}: respondiendo con el histórico de {minutos} minutos.");
+                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
+                    .json(&serde_json::json!({
+                        "token": cfg.token, "task_id": task_id, "resultado": series
+                    })).send().await;
+            }
+        }
+        Some("service_history") => {
+            // Task: histórico de un servicio de la última hora desde
+            // el SQLite local, compactado a un punto por minuto:
+            // valor = media del minuto y maximo = pico dentro de ese
+            // minuto, igual que monitoring_history. Solo se trae al
+            // abrir el detalle, no en cada ciclo de métricas.
+            if let (Some(task_id), Some(servicio_id)) = (
+                comando.get("task_id").and_then(|t| t.as_str()),
+                comando.get("servicio_id").and_then(|t| t.as_str()),
+            ) {
+                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60);
+                let desde = (chrono::Utc::now()
+                    - chrono::Duration::minutes(minutos)).to_rfc3339();
+                let mut series = serde_json::json!({"cpu": [], "ram": []});
+                if let Ok(mut stmt) = bd.prepare(
+                    "SELECT substr(fecha,1,16) AS minuto, avg(cpu), max(cpu), \
+                     avg(ram_mb), max(ram_mb) FROM servicios_historico \
+                     WHERE servicio_id=?1 AND fecha >= ?2 \
+                     GROUP BY minuto ORDER BY minuto") {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![servicio_id, desde], |f| {
+                        Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
+                            f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
+                            f.get::<_, f64>(4)?))
+                    }) {
+                        for fila in filas.flatten() {
+                            let (fecha, cpu, cpu_max, ram, ram_max) = fila;
+                            let redondea = |v: f64| (v * 10.0).round() / 10.0;
+                            series["cpu"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(cpu), "maximo": redondea(cpu_max)}));
+                            series["ram"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(ram), "maximo": redondea(ram_max)}));
+                        }
+                    }
+                }
+                println!("Task service_history {task_id}: respondiendo con el histórico de {minutos} minutos del servicio {servicio_id}.");
                 let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
                     .json(&serde_json::json!({
                         "token": cfg.token, "task_id": task_id, "resultado": series
