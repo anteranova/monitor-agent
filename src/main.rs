@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use sysinfo::{Disks, ProcessesToUpdate, System, Users};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const SERVIDOR_DEFECTO: &str = "https://farant.davsanco.es";
+const SERVIDOR_DEFECTO: &str = "https://farant.es";
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Config {
