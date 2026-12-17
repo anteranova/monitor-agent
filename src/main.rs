@@ -624,9 +624,10 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
         }
         Some("monitoring_history") => {
             // Task: histórico de la última hora desde el SQLite local,
-            // con los puntos reales de cada 10 s sin agrupar, para que
-            // el último punto sea la última medición y concuerde con
-            // el «Actual». Se responde de forma asíncrona con
+            // compactado a un punto por minuto: valor = media del
+            // minuto y maximo = pico dentro de ese minuto, para que
+            // la web marque outliers sin traer los puntos de 10 s.
+            // Se responde de forma asíncrona con
             // el mismo task_id para que el centro lo conecte con la
             // petición API del usuario que lo pidió.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
@@ -635,21 +636,24 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     - chrono::Duration::minutes(minutos)).to_rfc3339();
                 let mut series = serde_json::json!({"cpu": [], "ram": [], "disco": []});
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT fecha, cpu, ram, disco FROM metricas \
-                     WHERE fecha >= ?1 ORDER BY fecha") {
+                    "SELECT substr(fecha,1,16) AS minuto, avg(cpu), max(cpu), \
+                     avg(ram), max(ram), avg(disco), max(disco) FROM metricas \
+                     WHERE fecha >= ?1 GROUP BY minuto ORDER BY minuto") {
                     if let Ok(filas) = stmt.query_map(rusqlite::params![desde], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
-                            f.get::<_, f64>(2)?, f.get::<_, f64>(3)?))
+                            f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
+                            f.get::<_, f64>(4)?, f.get::<_, f64>(5)?,
+                            f.get::<_, f64>(6)?))
                     }) {
                         for fila in filas.flatten() {
-                            let (fecha, cpu, ram, disco) = fila;
+                            let (fecha, cpu, cpu_max, ram, ram_max, disco, disco_max) = fila;
                             let redondea = |v: f64| (v * 10.0).round() / 10.0;
                             series["cpu"].as_array_mut().unwrap()
-                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(cpu)}));
+                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(cpu), "maximo": redondea(cpu_max)}));
                             series["ram"].as_array_mut().unwrap()
-                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(ram)}));
+                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(ram), "maximo": redondea(ram_max)}));
                             series["disco"].as_array_mut().unwrap()
-                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(disco)}));
+                                .push(serde_json::json!({"fecha": fecha, "valor": redondea(disco), "maximo": redondea(disco_max)}));
                         }
                     }
                 }
