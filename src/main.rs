@@ -223,10 +223,77 @@ mod servicio_windows {
     }
 }
 
+#[cfg(windows)]
+fn desinstalar_servicio_windows() {
+    // --uninstall: parar y borrar el servicio. La configuracion y el
+    // historico local se conservan.
+    let consulta = std::process::Command::new("sc.exe").args(["query", "FarantAgent"]).output();
+    match consulta {
+        Ok(salida) if salida.status.success() => {}
+        Ok(salida) => {
+            let texto = String::from_utf8_lossy(&salida.stdout).to_string()
+                + &String::from_utf8_lossy(&salida.stderr);
+            if texto.contains("1060") {
+                println!("El servicio FarantAgent no estaba instalado. Nada que desinstalar.");
+                return;
+            }
+            eprintln!("No se pudo consultar el servicio. Ejecuta el ejecutable como administrador.");
+            std::process::exit(1);
+        }
+        Err(e) => { eprintln!("No se pudo ejecutar sc.exe: {e}"); std::process::exit(1); }
+    }
+    let _ = std::process::Command::new("sc.exe").args(["stop", "FarantAgent"]).output();
+    match std::process::Command::new("sc.exe").args(["delete", "FarantAgent"]).output() {
+        Ok(salida) if salida.status.success() =>
+            println!("Servicio FarantAgent desinstalado. La configuracion y el historico local se conservan."),
+        Ok(salida) => {
+            let texto = String::from_utf8_lossy(&salida.stdout).to_string()
+                + &String::from_utf8_lossy(&salida.stderr);
+            if texto.contains("5") || texto.to_lowercase().contains("denied") || texto.to_lowercase().contains("denegado") {
+                eprintln!("Sin permisos para borrar el servicio. Ejecuta el ejecutable como administrador.");
+            } else {
+                eprintln!("No se pudo borrar el servicio: {}", texto.trim());
+            }
+            std::process::exit(1);
+        }
+        Err(e) => { eprintln!("No se pudo ejecutar sc.exe: {e}"); std::process::exit(1); }
+    }
+}
+
+#[cfg(not(windows))]
+fn desinstalar_servicio_systemd() {
+    // --uninstall: parar y borrar el servicio. La configuracion y el
+    // historico local se conservan.
+    let unidad = "/etc/systemd/system/farant-agent.service";
+    if !std::path::Path::new(unidad).exists() {
+        println!("El servicio farant-agent no estaba instalado. Nada que desinstalar.");
+        return;
+    }
+    match std::process::Command::new("systemctl").args(["disable", "--now", "farant-agent"]).output() {
+        Ok(salida) if salida.status.success() => {}
+        Ok(salida) => {
+            let texto = String::from_utf8_lossy(&salida.stderr).to_string();
+            eprintln!("No se pudo parar el servicio: {}. Ejecuta el ejecutable con sudo.", texto.trim());
+            std::process::exit(1);
+        }
+        Err(e) => { eprintln!("No se pudo ejecutar systemctl: {e}"); std::process::exit(1); }
+    }
+    if let Err(e) = std::fs::remove_file(unidad) {
+        eprintln!("No se pudo borrar {unidad}: {e}. Ejecuta el ejecutable con sudo.");
+        std::process::exit(1);
+    }
+    let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+    println!("Servicio farant-agent desinstalado. La configuracion y el historico local se conservan.");
+}
+
 fn main() {
     #[cfg(windows)]
     {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--uninstall") {
+            desinstalar_servicio_windows();
+            return;
+        }
         if args.iter().any(|a| a == "--servicio") {
             servicio_windows::ejecutar();
             return;
@@ -241,6 +308,10 @@ fn main() {
     #[cfg(not(windows))]
     {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--uninstall") {
+            desinstalar_servicio_systemd();
+            return;
+        }
         if args.iter().any(|a| a == "--servicio") || std::env::var("FARANT_NO_INSTALL").is_ok() {
             tokio::runtime::Runtime::new().unwrap().block_on(ejecutar_agente());
             return;
