@@ -1,5 +1,6 @@
-// Agente de Farant: se registra con el token de registro, guarda el token
-// definitivo y cada 10 segundos envía consumos al centro por HTTPS.
+// Agente de Farant: se conecta con el token de registro firmado y espera
+// a que el usuario configure el servidor en el panel; entonces recibe el
+// token definitivo, lo guarda y cada 10 segundos envía consumos.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -42,6 +43,26 @@ fn guardar_config(cfg: &Config) {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct ConfigRegistro { servidor: String, token_registro: String }
+
+fn ruta_registro() -> PathBuf { carpeta_datos().join("farant-registro.json") }
+
+fn guardar_registro(servidor: &str, token_registro: &str) {
+    let _ = std::fs::create_dir_all(carpeta_datos());
+    let datos = ConfigRegistro { servidor: servidor.to_string(), token_registro: token_registro.to_string() };
+    let _ = std::fs::write(ruta_registro(), serde_json::to_string_pretty(&datos).unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(ruta_registro(), std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn leer_registro() -> Option<ConfigRegistro> {
+    serde_json::from_str(&std::fs::read_to_string(ruta_registro()).ok()?).ok()
+}
+
 fn leer_config() -> Option<Config> {
     let texto = std::fs::read_to_string(ruta_config()).ok()?;
     serde_json::from_str(&texto).ok()
@@ -80,24 +101,40 @@ fn abrir_bd() -> rusqlite::Connection {
 }
 
 #[derive(Deserialize)]
-struct RespuestaRegistro { token: String }
+struct RespuestaRegistro { estado: Option<String>, token: Option<String> }
 
+// Se conecta como pendiente y espera, latiendo cada 10 segundos, hasta
+// que el usuario configure el servidor en el panel y el centro entregue
+// el token definitivo. Si el agente se para antes, no queda nada creado.
 async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &str) -> Result<Config, String> {
     let hostname = System::host_name().unwrap_or_else(|| "sin-nombre".into());
     let so = format!("{} {}", System::name().unwrap_or_default(), System::os_version().unwrap_or_default());
-    let resp = cliente.post(format!("{servidor}/api/agente/registro"))
-        .json(&serde_json::json!({
-            "token": token_registro,
-            "hostname": hostname,
-            "sistema_operativo": so.trim(),
-            "version": VERSION
-        }))
-        .send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("el centro rechazó el registro ({})", resp.status()));
+    let mut avisado = false;
+    loop {
+        let resp = cliente.post(format!("{servidor}/api/agente/registro"))
+            .json(&serde_json::json!({
+                "token": token_registro,
+                "hostname": hostname,
+                "sistema_operativo": so.trim(),
+                "version": VERSION
+            }))
+            .send().await;
+        match resp {
+            Ok(resp) if resp.status().is_success() => {
+                let datos: RespuestaRegistro = resp.json().await.map_err(|e| e.to_string())?;
+                if let Some(token) = datos.token {
+                    return Ok(Config { servidor: servidor.to_string(), token });
+                }
+                if !avisado {
+                    println!("Conectado. Esperando a que configures el servidor en el panel de Farant…");
+                    avisado = true;
+                }
+            }
+            Ok(resp) => return Err(format!("el centro rechazó el registro ({})", resp.status())),
+            Err(e) => eprintln!("Sin conexión con el centro: {e}. Reintentando…"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
-    let datos: RespuestaRegistro = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(Config { servidor: servidor.to_string(), token: datos.token })
 }
 
 fn medir(sistema: &mut System, discos: &Disks) -> (f32, f32, f32) {
@@ -252,10 +289,11 @@ fn token_incrustado() -> Option<String> {
     let resto = &cola[pos + marca.len()..];
     let fin = resto.iter().position(|b| *b == b'\n').unwrap_or(resto.len());
     let token = std::str::from_utf8(&resto[..fin]).ok()?.trim().to_string();
-    // Formato uuid.uuid: descarta la marca literal que lleva el propio código.
+    // Token firmado base64url.base64url (o legado uuid.uuid): descarta la
+    // marca literal que lleva el propio código.
     let partes: Vec<&str> = token.split('.').collect();
-    let es_uuid = |t: &str| t.len() == 36 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-    if partes.len() == 2 && partes.iter().all(|t| es_uuid(t)) { Some(token) } else { None }
+    let valido = |t: &str| t.len() >= 20 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if partes.len() == 2 && partes.iter().all(|t| valido(t)) { Some(token) } else { None }
 }
 
 fn token_registro_disponible() -> Option<String> {
@@ -267,13 +305,13 @@ fn token_registro_disponible() -> Option<String> {
 
 async fn registrar_si_hace_falta() {
     if leer_config().is_some() { return; }
+    // El servicio esperara a la configuracion; aqui solo se deja guardado
+    // el token de registro (en Linux el ejecutable se copia y perderia el
+    // token incrustado).
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     if let Some(token) = token_registro_disponible() {
-        let cliente = reqwest::Client::new();
-        if let Ok(cfg) = registrar(&cliente, &servidor, &token).await {
-            guardar_config(&cfg);
-            println!("Registrado. Token definitivo guardado.");
-        }
+        guardar_registro(&servidor, &token);
+        println!("Token de registro guardado. El servicio se conectara y esperara a que configures el servidor en el panel.");
     }
 }
 
@@ -394,16 +432,20 @@ async fn ejecutar_agente() {
     let cfg = match leer_config() {
         Some(cfg) => cfg,
         None => {
+            let guardado = leer_registro();
+            let servidor = guardado.as_ref().map(|r| r.servidor.clone()).unwrap_or(servidor);
             let token_registro = token_registro_disponible()
+                .or_else(|| guardado.map(|r| r.token_registro))
                 .unwrap_or_else(|| {
                     eprintln!("Uso: farant-agent <token-de-registro>");
                     std::process::exit(2);
                 });
-            println!("Registrando el agente en {servidor}…");
+            println!("Conectando el agente con {servidor}…");
             match registrar(&cliente, &servidor, &token_registro).await {
                 Ok(cfg) => {
                     guardar_config(&cfg);
-                    println!("Registrado. Token definitivo guardado en {}", ruta_config().display());
+                    let _ = std::fs::remove_file(ruta_registro());
+                    println!("Servidor configurado. Token definitivo guardado en {}", ruta_config().display());
                     cfg
                 }
                 Err(e) => { eprintln!("Error de registro: {e}"); std::process::exit(1); }
