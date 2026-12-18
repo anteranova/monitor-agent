@@ -1,9 +1,35 @@
 # Auto-update del agente — diseño
 
 Objetivo: que el agente se actualice solo sin dejar el servidor sin
-monitorizar y con rollback automático si la versión nueva falla.
+monitorizar y sin que un fallo de la versión nueva deje el servidor
+a ciegas.
 
-## Paso 1 (hecho, 0.5.8): servicios versionados y relevo
+## Principio (corrección de David, 18 dic 2026)
+
+El agente antiguo no sabe que es el antiguo: no se para, no espera y
+no hace nada distinto. Las dos versiones funcionan como siempre, cada
+una envía su monitorización cada 10 segundos y mantiene su petición
+persistente de escucha. La diferencia está en el centro:
+
+- El centro detecta que tiene dos conexiones para un solo servidor,
+  cada una con su versión.
+- Prioriza siempre la versión más elevada: sus métricas, servicios y
+  aplicaciones mandan en el estado; los de la otra se aceptan pero no
+  pisan nada.
+- Los tasks y comandos van solo a la conexión de la versión más
+  alta. Si esa cae, pasan a la siguiente sin que ninguna note nada.
+- El servidor está activo si al menos una conexión vive; error solo
+  si caen todas.
+- La interfaz muestra las versiones conectadas («agentes 0.5.9 +
+  0.5.8») mientras coexisten.
+
+Así el mecanismo no es sensible a bugs de coordinación entre
+versiones: no hay fichero de estado compartido ni relevo local (el
+relevo con `activo.json` de la 0.5.8 se retiró en la 0.5.9). El
+histórico SQLite local se abre en WAL con espera ante bloqueos para
+que las dos versiones escriban sin pelearse.
+
+## Servicios versionados (desde 0.5.8)
 
 - El servicio lleva la versión en el nombre:
   - Windows: `FarantAgent-<version>` (visible «Farant Agent <version>»),
@@ -11,33 +37,25 @@ monitorizar y con rollback automático si la versión nueva falla.
   - Linux: `farant-agent-<version>.service`,
     ejecutable en `/usr/local/bin/farant-agent-<version>`.
 - Al instalar, el servicio antiguo sin versión (`FarantAgent` /
-  `farant-agent`) se para y se borra: migración automática.
+  `farant-agent`) se para y se borra: migración automática. Otros
+  servicios versionados se quedan corriendo.
 - `--uninstall` para y borra el servicio sin versión y todos los
   versionados. La configuración y el histórico local se conservan.
-- Pueden coexistir dos versiones corriendo. Solo una es la **activa**
-  (envía métricas, mantiene la escucha persistente y responde tasks);
-  la otra espera vigilando.
-- Quién manda lo decide `activo.json` en la carpeta de datos
-  (`ProgramData\Farant` o `/etc/farant`): versión, pid y latido. El
-  activo refresca el latido cada 5 s. Reglas:
-  - Sin estado o latido caducado (>30 s): quien lo vea reclama.
-  - Una versión más nueva en espera reclama tras 10 s de gracia; la
-    anterior se retira a esperar y queda como **rollback**: si la
-    nueva deja de latir, la anterior retoma sola.
-  - Versión igual o menor que la activa: espera sin tocar nada.
-- `FARANT_SIN_RELEVO=1` desactiva el mecanismo (desarrollo/pruebas).
 
-## Paso 2 (siguiente, sin implementar)
+## Paso siguiente (sin implementar)
 
 1. El centro publica la última versión del agente (versión + URL +
-   hash) y el agente activo lo comprueba en cada ciclo o por comando.
+   hash) y el agente lo comprueba en cada ciclo o por comando. Como
+   los comandos solo llegan a la versión más alta, solo ella inicia
+   la actualización.
 2. Descarga el ejecutable nuevo a la carpeta `bin` versionada,
    verifica el hash (y firma cuando haya certificado) y crea/arranca
    el servicio de la versión nueva.
-3. La nueva reclama el puesto por el relevo del paso 1; la anterior
-   queda en espera como rollback durante un periodo de gracia.
-4. Si la nueva se mantiene sana (latido + conexión con el centro
-   durante X minutos), se para y borra el servicio antiguo y su
-   ejecutable. Si falla, la anterior retoma y se marca la versión
-   como mala para no reintentar en bucle.
+3. La nueva conecta y el centro empieza a priorizarla sola; la
+   anterior sigue corriendo como red de seguridad.
+4. Tras un periodo sana de la nueva (conexión estable X minutos), se
+   para y borra el servicio antiguo y su ejecutable. Si la nueva
+   falla y deja de conectar, el centro vuelve a priorizar la
+   anterior automáticamente y se marca la versión como mala para no
+   reintentar en bucle.
 5. Limpieza: nunca más de dos versiones instaladas.

@@ -74,6 +74,10 @@ fn leer_config() -> Option<Config> {
 fn abrir_bd() -> rusqlite::Connection {
     let _ = std::fs::create_dir_all(carpeta_datos());
     let bd = rusqlite::Connection::open(ruta_bd()).expect("no se pudo abrir el histórico local");
+    // Dos versiones pueden correr a la vez escribiendo el mismo
+    // histórico: WAL y espera ante bloqueos para que ninguna pierda
+    // datos por la otra.
+    let _ = bd.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     bd.execute_batch(
         "CREATE TABLE IF NOT EXISTS metricas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,94 +109,6 @@ fn abrir_bd() -> rusqlite::Connection {
         );",
     ).expect("no se pudo crear la tabla de métricas");
     bd
-}
-
-// ===== Relevo entre versiones (auto-update, paso 1) =====
-// Pueden coexistir dos servicios de versiones distintas. Solo uno es
-// el activo: el que envía métricas, mantiene la escucha persistente y
-// responde tasks. El otro queda en espera vigilando.
-//
-// Quién manda se decide con un fichero de estado compartido en la
-// carpeta de datos (activo.json: versión, pid y latido). El activo
-// refresca su latido cada 5 s. Reglas:
-// - Sin estado o latido caducado (>30 s): quien lo vea reclama.
-// - Una versión más nueva en espera reclama tras 10 s de gracia; la
-//   anterior ve que el estado ya no es suyo y se retira a esperar
-//   (queda como rollback: si la nueva deja de latir, retoma).
-// - Versión igual o menor que la activa: espera sin tocar nada.
-// Así nunca hay dos enviando métricas ni dos escuchas peleándose.
-#[derive(Serialize, Deserialize, Clone)]
-struct EstadoActivo { version: String, pid: u32, latido: i64 }
-
-fn ruta_estado_activo() -> PathBuf { carpeta_datos().join("activo.json") }
-
-fn leer_estado_activo() -> Option<EstadoActivo> {
-    serde_json::from_str(&std::fs::read_to_string(ruta_estado_activo()).ok()?).ok()
-}
-
-fn escribir_estado_activo() {
-    let _ = std::fs::create_dir_all(carpeta_datos());
-    let estado = EstadoActivo {
-        version: VERSION.to_string(),
-        pid: std::process::id(),
-        latido: chrono::Utc::now().timestamp(),
-    };
-    let _ = std::fs::write(ruta_estado_activo(),
-        serde_json::to_string_pretty(&estado).unwrap());
-}
-
-/// Compara versiones "x.y.z" numéricamente.
-fn version_mayor(a: &str, b: &str) -> bool {
-    let partes = |v: &str| v.split('.')
-        .map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    partes(a) > partes(b)
-}
-
-fn sin_relevo() -> bool { std::env::var("FARANT_SIN_RELEVO").is_ok() }
-
-/// Espera hasta ser el activo y reclama el puesto escribiendo el
-/// estado. Devuelve cuando este proceso manda.
-async fn esperar_turno() {
-    if sin_relevo() { return; }
-    let mi_pid = std::process::id();
-    let mut esperando_desde: Option<std::time::Instant> = None;
-    loop {
-        let ahora = chrono::Utc::now().timestamp();
-        match leer_estado_activo() {
-            None => { escribir_estado_activo(); return; }
-            Some(e) if e.pid == mi_pid => { escribir_estado_activo(); return; }
-            Some(e) if ahora - e.latido > 30 => {
-                println!("El agente activo ({} pid {}) no late desde hace {} s. Tomando el relevo.",
-                    e.version, e.pid, ahora - e.latido);
-                escribir_estado_activo(); return;
-            }
-            Some(e) if version_mayor(VERSION, &e.version) => {
-                let desde = *esperando_desde.get_or_insert_with(std::time::Instant::now);
-                if desde.elapsed() >= std::time::Duration::from_secs(10) {
-                    println!("Versión {VERSION} más nueva que la activa ({}). Reclamando el puesto; la anterior queda en espera.",
-                        e.version);
-                    escribir_estado_activo(); return;
-                }
-            }
-            Some(e) => {
-                if esperando_desde.is_none() {
-                    println!("Agente {} (pid {}) activo. Esta versión ({VERSION}) queda en espera vigilando.",
-                        e.version, e.pid);
-                }
-                esperando_desde = Some(std::time::Instant::now());
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    }
-}
-
-/// ¿Sigo siendo el activo? Refresca el latido si lo soy.
-fn sigo_activo() -> bool {
-    if sin_relevo() { return true; }
-    match leer_estado_activo() {
-        Some(e) if e.pid == std::process::id() => { escribir_estado_activo(); true }
-        _ => false,
-    }
 }
 
 fn nombre_servicio() -> String {
@@ -258,8 +174,8 @@ fn instalar_servicio_windows() {
     // Doble clic: copiarse a la carpeta de datos con nombre versionado,
     // crear el servicio FarantAgent-<version>, arrancarlo y cerrarse.
     // El servicio antiguo sin versión se para y se borra (migración);
-    // otros servicios versionados se quedan: el relevo decide quién
-    // manda y la versión anterior sirve de rollback.
+    // otros servicios versionados se quedan corriendo: cada versión
+    // funciona independiente y el centro prioriza la más alta.
     let exe = std::env::current_exe().expect("ruta del ejecutable");
     let destino_dir = carpeta_datos().join("bin");
     let _ = std::fs::create_dir_all(&destino_dir);
@@ -370,7 +286,7 @@ fn desinstalar_servicio_windows() {
             }
         }
     }
-    let _ = std::fs::remove_file(ruta_estado_activo());
+    let _ = std::fs::remove_file(carpeta_datos().join("activo.json")); // resto del relevo de 0.5.8
     println!("La configuración y el histórico local se conservan.");
 }
 
@@ -411,7 +327,7 @@ fn desinstalar_servicio_systemd() {
         println!("Servicio {servicio} desinstalado.");
     }
     let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
-    let _ = std::fs::remove_file(ruta_estado_activo());
+    let _ = std::fs::remove_file(carpeta_datos().join("activo.json")); // resto del relevo de 0.5.8
     println!("La configuración y el histórico local se conservan.");
 }
 
@@ -465,8 +381,8 @@ fn instalar_servicio_systemd() {
         let _ = std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755));
     }
     // Migración: fuera la unidad sin versión de antes de 0.5.8. Otras
-    // unidades versionadas se quedan: el relevo decide quién manda y
-    // la versión anterior sirve de rollback.
+    // unidades versionadas se quedan corriendo: cada versión funciona
+    // independiente y el centro prioriza la más alta.
     let _ = std::process::Command::new("systemctl")
         .args(["disable", "--now", "farant-agent"]).output();
     let _ = std::fs::remove_file("/etc/systemd/system/farant-agent.service");
@@ -731,17 +647,10 @@ fn medir_servicios(sistema: &System, usuarios: &Users, bd: &rusqlite::Connection
 }
 
 async fn ejecutar_agente() {
-    // Relevo: solo una versión manda. Si otra más nueva reclama el
-    // puesto, esta se retira a esperar y retoma si la nueva deja de
-    // latir (rollback).
-    loop {
-        esperar_turno().await;
-        ejecutar_activo().await;
-        println!("Otra versión ha tomado el relevo. Quedando en espera.");
-    }
-}
-
-async fn ejecutar_activo() {
+    // Cada versión funciona independiente, sin saber si hay otra: envía
+    // su monitorización cada 10 s y mantiene su escucha. Si dos
+    // versiones corren a la vez, el centro detecta las dos conexiones
+    // y prioriza la más alta para tasks y estado; esta no nota nada.
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     let cliente = reqwest::Client::new();
 
@@ -776,10 +685,10 @@ async fn ejecutar_activo() {
     //    polling). Los comandos llegan al bucle principal por un canal.
     let (tx_comandos, mut rx_comandos) =
         tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-    let escucha = {
+    {
         let cfg_escucha = cfg.clone();
-        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await })
-    };
+        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await });
+    }
 
     // 3) Bucle de monitorización cada 10 segundos. Los servicios a
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
@@ -797,15 +706,8 @@ async fn ejecutar_activo() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     println!("Farant Agent {VERSION} en marcha. Escucha persistente activa; enviando consumos cada 10 segundos.");
     let mut intervalo = tokio::time::interval(std::time::Duration::from_secs(10));
-    let mut latido = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         tokio::select! {
-            _ = latido.tick() => {
-                if !sigo_activo() {
-                    escucha.abort();
-                    return;
-                }
-            }
             _ = intervalo.tick() => {
                 enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
                                 &mut servicios, &mut aplicaciones).await;
@@ -1056,18 +958,5 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         }
         Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
         Err(e) => eprintln!("Sin conexión con el centro: {e}"),
-    }
-}
-
-#[cfg(test)]
-mod pruebas {
-    use super::version_mayor;
-    #[test]
-    fn comparar_versiones() {
-        assert!(version_mayor("0.5.8", "0.5.7"));
-        assert!(version_mayor("0.6.0", "0.5.9"));
-        assert!(version_mayor("1.0.0", "0.9.9"));
-        assert!(!version_mayor("0.5.7", "0.5.8"));
-        assert!(!version_mayor("0.5.8", "0.5.8"));
     }
 }
