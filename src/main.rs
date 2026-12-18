@@ -1,8 +1,8 @@
 // Agente de Farant: se conecta con el token de registro firmado y espera
 // a que el usuario configure el servidor en el panel; entonces recibe el
-// token definitivo, lo guarda, mantiene una petición HTTPS persistente
-// de escucha para recibir comandos al instante y cada 10 segundos envía
-// consumos.
+// token definitivo, lo guarda y abre UNA conexión HTTPS persistente
+// bidireccional: por ella suben los consumos cada 10 segundos y las
+// respuestas de tasks, y bajan los comandos. Sin polling.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -742,14 +742,21 @@ async fn ejecutar_agente() {
         }
     };
 
-    // 2) Petición HTTPS persistente de escucha: siempre hay una petición
-    //    abierta al centro esperando comandos (símil Socket.IO en modo
-    //    polling). Los comandos llegan al bucle principal por un canal.
+    // 2) Una sola conexión HTTPS persistente bidireccional: por ella
+    //    suben métricas y respuestas de tasks (canal de salida) y
+    //    bajan comandos (canal de comandos). Sin polling.
     let (tx_comandos, mut rx_comandos) =
         tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let (tx_salida, rx_salida) =
+        tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let conectado = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let cfg_escucha = cfg.clone();
-        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await });
+        let cfg_conexion = cfg.clone();
+        let conectado_conexion = conectado.clone();
+        tokio::spawn(async move {
+            conexion_persistente(cfg_conexion, rx_salida, tx_comandos,
+                                 conectado_conexion).await
+        });
     }
 
     // 3) Bucle de monitorización cada 10 segundos. Los servicios a
@@ -766,69 +773,108 @@ async fn ejecutar_agente() {
     sistema.refresh_cpu_usage();
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    println!("Farant Agent {VERSION} en marcha. Escucha persistente activa; enviando consumos cada 10 segundos.");
+    println!("Farant Agent {VERSION} en marcha. Conexión persistente única; enviando consumos cada 10 segundos.");
     let mut intervalo = tokio::time::interval(std::time::Duration::from_secs(10));
     loop {
         tokio::select! {
             _ = intervalo.tick() => {
-                enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
+                enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &discos,
                                 &mut servicios, &mut aplicaciones).await;
             }
             Some(comando) = rx_comandos.recv() => {
-                procesar_comando(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
+                procesar_comando(&tx_salida, &bd, &mut sistema, &usuarios, &discos,
                                  &mut servicios, &mut aplicaciones, &comando).await;
             }
         }
     }
 }
 
-// Mantiene siempre abierta la petición de escucha: el centro la retiene
-// hasta 55 s o hasta que haya un comando. Al responder, reconecta al
-// instante; solo espera si hay un error de red o rechazo.
-async fn escucha_persistente(cfg: Config,
-                             tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) {
-    let cliente = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(75))
-        .build().unwrap_or_else(|_| reqwest::Client::new());
+// Mantiene abierta la unica conexion persistente con el centro:
+// POST con cuerpo chunked de subida (NDJSON: metricas y respuestas
+// de tasks) y respuesta chunked de bajada (NDJSON: comandos, tasks
+// y latido cada 20 s). Si el centro cae, se reinicia o la conexion
+// se corta, reintenta cada 10 s sin parar nunca.
+async fn conexion_persistente(
+    cfg: Config,
+    rx_salida: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    tx_comandos: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    conectado: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    // El receptor de salida sobrevive a las reconexiones.
+    let rx_salida = std::sync::Arc::new(tokio::sync::Mutex::new(rx_salida));
     loop {
-        println!("Petición persistente de escucha abierta con el centro.");
-        let envio = cliente.post(format!("{}/api/agente/escucha", cfg.servidor))
-            .json(&serde_json::json!({ "token": cfg.token, "version": VERSION }))
+        // Sin timeout total: la conexion debe vivir indefinidamente.
+        // Solo timeout de conexion inicial.
+        let cliente = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build().unwrap_or_else(|_| reqwest::Client::new());
+        let subida = futures_util::stream::unfold(rx_salida.clone(), |rx| async move {
+            let mensaje = rx.lock().await.recv().await?;
+            let mut linea = serde_json::to_vec(&mensaje).unwrap_or_default();
+            linea.push(b'\n');
+            Some((Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(linea)), rx))
+        });
+        println!("Abriendo la conexión persistente con el centro…");
+        let envio = cliente.post(format!("{}/api/agente/conexion", cfg.servidor))
+            .header("x-farant-token", &cfg.token)
+            .header("x-farant-version", VERSION)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
+            .body(reqwest::Body::wrap_stream(subida))
             .send().await;
         match envio {
             Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
-                    Ok(datos) => {
-                        if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
-                            for comando in comandos {
-                                let _ = tx.send(comando.clone());
+                conectado.store(true, Ordering::Relaxed);
+                println!("Conexión persistente abierta con el centro.");
+                let mut flujo = resp.bytes_stream();
+                let mut bufer: Vec<u8> = Vec::new();
+                loop {
+                    // El centro manda latido cada 20 s: 45 s sin nada
+                    // significa conexion muerta, a reconectar.
+                    let trozo = tokio::time::timeout(
+                        std::time::Duration::from_secs(45), flujo.next()).await;
+                    let trozo = match trozo {
+                        Ok(Some(Ok(trozo))) => trozo,
+                        Ok(Some(Err(e))) => {
+                            eprintln!("Conexión persistente interrumpida: {e}");
+                            break;
+                        }
+                        Ok(None) => {
+                            eprintln!("El centro cerró la conexión persistente.");
+                            break;
+                        }
+                        Err(_) => {
+                            eprintln!("Sin latido del centro en 45 s; reconectando.");
+                            break;
+                        }
+                    };
+                    bufer.extend_from_slice(&trozo);
+                    while let Some(pos) = bufer.iter().position(|b| *b == b'\n') {
+                        let linea: Vec<u8> = bufer.drain(..=pos).collect();
+                        if let Ok(comando) =
+                            serde_json::from_slice::<serde_json::Value>(&linea) {
+                            if comando.get("tipo").and_then(|t| t.as_str())
+                                != Some("latido") {
+                                let _ = tx_comandos.send(comando);
                             }
                         }
-                        // Reconexión inmediata, sin espera.
-                    }
-                    Err(e) => {
-                        eprintln!("Respuesta de escucha no válida: {e}. Reintentando en 10 s…");
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     }
                 }
             }
-            // Centro caido, reiniciandose o rechazando: reintentar
-            // cada 10 s, sin parar nunca.
-            Ok(resp) => {
-                eprintln!("La escucha persistente fue rechazada ({}). Reintentando en 10 s…", resp.status());
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            }
-            Err(e) => {
-                eprintln!("Escucha persistente interrumpida: {e}. Reintentando en 10 s…");
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            }
+            Ok(resp) => eprintln!(
+                "La conexión persistente fue rechazada ({}).", resp.status()),
+            Err(e) => eprintln!("Sin conexión con el centro: {e}"),
         }
+        conectado.store(false, Ordering::Relaxed);
+        eprintln!("Reintentando la conexión en 10 s…");
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }
 
-async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
-                          sistema: &mut System, usuarios: &Users, discos: &Disks,
+async fn procesar_comando(salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+                          bd: &rusqlite::Connection,
+                          sistema: &mut System, usuarios: &Users, _discos: &Disks,
                           servicios: &mut Vec<ServicioMonitorizado>,
                           aplicaciones: &mut bool,
                           comando: &serde_json::Value) {
@@ -845,10 +891,7 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                 let procesos = listar_procesos(sistema, usuarios);
                 println!("Task list_processes {task_id}: respondiendo con {} procesos en {} ms.",
                     procesos.as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis());
-                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
-                    .json(&serde_json::json!({
-                        "token": cfg.token, "task_id": task_id, "resultado": procesos
-                    })).send().await;
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": procesos}));
             }
         }
         Some("list_services") => {
@@ -859,10 +902,7 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                 let servicios = listar_servicios_sistema();
                 println!("Task list_services {task_id}: respondiendo con {} servicios en {} ms.",
                     servicios.as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis());
-                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
-                    .json(&serde_json::json!({
-                        "token": cfg.token, "task_id": task_id, "resultado": servicios
-                    })).send().await;
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": servicios}));
             }
         }
         Some("monitoring_history") => {
@@ -901,10 +941,7 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     }
                 }
                 println!("Task monitoring_history {task_id}: respondiendo con el histórico de {minutos} minutos.");
-                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
-                    .json(&serde_json::json!({
-                        "token": cfg.token, "task_id": task_id, "resultado": series
-                    })).send().await;
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": series}));
             }
         }
         Some("service_history") => {
@@ -942,10 +979,7 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     }
                 }
                 println!("Task service_history {task_id}: respondiendo con el histórico de {minutos} minutos del servicio {servicio_id}.");
-                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
-                    .json(&serde_json::json!({
-                        "token": cfg.token, "task_id": task_id, "resultado": series
-                    })).send().await;
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": series}));
             }
         }
         Some("set_alias") => {
@@ -955,12 +989,8 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                 let alias = comando.get("alias").and_then(|v| v.as_str()).unwrap_or("");
                 guardar_alias(bd, servicio_id, alias);
                 if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                    let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
-                        .json(&serde_json::json!({
-                            "token": cfg.token, "task_id": task_id,
-                            "resultado": {"ok": true, "servicio_id": servicio_id,
-                                          "alias": alias.trim()}
-                        })).send().await;
+                    let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": {"ok": true, "servicio_id": servicio_id,
+                                          "alias": alias.trim()}}));
                 }
             }
         }
@@ -990,21 +1020,28 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
     }
 }
 
-async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
+async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+                         conectado: &std::sync::atomic::AtomicBool,
+                         bd: &rusqlite::Connection,
                          sistema: &mut System, usuarios: &Users, discos: &Disks,
                          servicios: &mut Vec<ServicioMonitorizado>,
                          aplicaciones: &mut bool) {
     let (cpu, ram, disco) = medir(sistema, discos);
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     let fecha = chrono::Utc::now().to_rfc3339();
+    // El historico local se guarda siempre, haya conexion o no.
     let _ = bd.execute(
         "INSERT INTO metricas (fecha, cpu, ram, disco) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![fecha, cpu, ram, disco],
     );
     let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
+    if !conectado.load(std::sync::atomic::Ordering::Relaxed) {
+        // Sin conexion no se encolan metricas viejas: al reconectar
+        // sube el ciclo siguiente, fresco.
+        return;
+    }
     let mut cuerpo = serde_json::json!({
-        "token": cfg.token,
-        "version": VERSION,
+        "tipo": "metricas",
         "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
                       "ram": (ram * 10.0).round() / 10.0,
                       "disco": (disco * 10.0).round() / 10.0 },
@@ -1020,24 +1057,7 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         cuerpo["procesos"] = listar_procesos(sistema, usuarios);
         cuerpo["servicios_sistema"] = listar_servicios_sistema();
     }
-    let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
-        .json(&cuerpo).send().await;
-    match envio {
-        Ok(resp) if resp.status().is_success() => {
-            println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
-            // Compatibilidad: si el centro entrega comandos en la
-            // respuesta de datos (agente sin escucha), se procesan
-            // igual que los de la escucha persistente.
-            if let Ok(datos) = resp.json::<serde_json::Value>().await {
-                if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
-                    for comando in comandos.clone() {
-                        procesar_comando(cliente, cfg, bd, sistema, usuarios, discos,
-                                         servicios, aplicaciones, &comando).await;
-                    }
-                }
-            }
-        }
-        Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
-        Err(e) => eprintln!("Sin conexión con el centro: {e}"),
+    if salida.send(cuerpo).is_ok() {
+        println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
     }
 }
