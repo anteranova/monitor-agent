@@ -141,7 +141,14 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
             .send().await;
         match resp {
             Ok(resp) if resp.status().is_success() => {
-                let datos: RespuestaRegistro = resp.json().await.map_err(|e| e.to_string())?;
+                let datos: RespuestaRegistro = match resp.json().await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("Respuesta de registro no válida: {e}. Reintentando en 10 s…");
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        continue;
+                    }
+                };
                 if let Some(token) = datos.token {
                     return Ok(Config { servidor: servidor.to_string(), token });
                 }
@@ -150,8 +157,10 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
                     avisado = true;
                 }
             }
-            Ok(resp) => return Err(format!("el centro rechazó el registro ({})", resp.status())),
-            Err(e) => eprintln!("Sin conexión con el centro: {e}. Reintentando…"),
+            // Nunca parar: si el centro se reinicia o rechaza un
+            // momento, se reintenta cada 10 s hasta conectar.
+            Ok(resp) => eprintln!("El centro rechazó el registro ({}). Reintentando en 10 s…", resp.status()),
+            Err(e) => eprintln!("Sin conexión con el centro: {e}. Reintentando en 10 s…"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
@@ -699,7 +708,13 @@ async fn ejecutar_agente() {
     // versiones corren a la vez, el centro detecta las dos conexiones
     // y prioriza la más alta para tasks y estado; esta no nota nada.
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
-    let cliente = reqwest::Client::new();
+    // Timeouts siempre: si el centro se cae o se queda colgado, ningun
+    // envio bloquea el bucle; a los 15 s se da por fallido y el ciclo
+    // de 10 s sigue reintentando sin parar nunca.
+    let cliente = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
+        .build().unwrap_or_else(|_| reqwest::Client::new());
 
     // 1) Configuración: si ya hay token definitivo, usarlo; si no, registrarse
     //    con el token que venga como argumento o en FARANT_TOKEN_REGISTRO.
@@ -773,6 +788,7 @@ async fn ejecutar_agente() {
 async fn escucha_persistente(cfg: Config,
                              tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) {
     let cliente = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(75))
         .build().unwrap_or_else(|_| reqwest::Client::new());
     loop {
@@ -782,22 +798,30 @@ async fn escucha_persistente(cfg: Config,
             .send().await;
         match envio {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(datos) = resp.json::<serde_json::Value>().await {
-                    if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
-                        for comando in comandos {
-                            let _ = tx.send(comando.clone());
+                match resp.json::<serde_json::Value>().await {
+                    Ok(datos) => {
+                        if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
+                            for comando in comandos {
+                                let _ = tx.send(comando.clone());
+                            }
                         }
+                        // Reconexión inmediata, sin espera.
+                    }
+                    Err(e) => {
+                        eprintln!("Respuesta de escucha no válida: {e}. Reintentando en 10 s…");
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     }
                 }
-                // Reconexión inmediata, sin espera.
             }
+            // Centro caido, reiniciandose o rechazando: reintentar
+            // cada 10 s, sin parar nunca.
             Ok(resp) => {
-                eprintln!("La escucha persistente fue rechazada ({}). Reintentando…", resp.status());
+                eprintln!("La escucha persistente fue rechazada ({}). Reintentando en 10 s…", resp.status());
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             }
             Err(e) => {
-                eprintln!("Escucha persistente interrumpida: {e}. Reintentando…");
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                eprintln!("Escucha persistente interrumpida: {e}. Reintentando en 10 s…");
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             }
         }
     }
