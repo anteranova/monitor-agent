@@ -904,6 +904,10 @@ async fn conexion_persistente(
                         }
                     };
                     bufer.extend_from_slice(&trozo);
+                    if bufer.len() > 16 * 1024 * 1024 {
+                        eprintln!("Mensaje del centro demasiado grande; reconectando.");
+                        break;
+                    }
                     while let Some(pos) = bufer.iter().position(|b| *b == b'\n') {
                         let linea: Vec<u8> = bufer.drain(..=pos).collect();
                         if let Ok(comando) =
@@ -939,8 +943,11 @@ fn ruta_ejecutable_version(version: &str) -> PathBuf {
 }
 
 fn version_valida(v: &str) -> bool {
+    // Solo numeros y puntos (0.7.4): nada de "..", guiones ni rutas,
+    // porque la version acaba en rutas de fichero y nombres de servicio.
     !v.is_empty() && v.len() <= 32
-        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !v.starts_with('.') && !v.ends_with('.') && !v.contains("..")
 }
 
 /// Task actualizar_agente: descarga la nueva versión del enlace que
@@ -952,8 +959,12 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
     let version = comando.get("version").and_then(|v| v.as_str()).unwrap_or("");
     let checksum = comando.get("checksum_sha256").and_then(|v| v.as_str())
         .unwrap_or("").to_lowercase();
-    let url = comando.get("url_descarga").and_then(|v| v.as_str()).unwrap_or("");
-    if !version_valida(version) || checksum.len() != 64 || url.is_empty() {
+    // La URL del task no se obedece: se descarga siempre del centro
+    // configurado. Si no, un task manipulado haria POST del token
+    // del agente a un servidor ajeno.
+    let url = format!("{}/api/agente/descargar-version", cfg.servidor.trim_end_matches('/'));
+    if !version_valida(version) || checksum.len() != 64
+        || !checksum.chars().all(|c| c.is_ascii_hexdigit()) {
         return serde_json::json!({"ok": false, "error": "task de actualización incompleto"});
     }
     let sistema = if cfg!(windows) { "windows" } else { "linux" };
@@ -963,14 +974,34 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
         Ok(c) => c,
         Err(e) => return serde_json::json!({"ok": false, "error": format!("cliente HTTP: {e}")}),
     };
-    let respuesta = cliente.post(url)
+    let respuesta = cliente.post(&url)
         .json(&serde_json::json!({"token": cfg.token, "sistema": sistema, "version": version}))
         .send().await;
     let binario = match respuesta {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) => b,
-            Err(e) => return serde_json::json!({"ok": false, "error": format!("descarga interrumpida: {e}")}),
-        },
+        Ok(r) if r.status().is_success() => {
+            // Tope de 128 MB leyendo por trozos: nada de agotar la
+            // memoria con una descarga infinita.
+            use futures_util::StreamExt;
+            let mut flujo = r.bytes_stream();
+            let mut datos: Vec<u8> = Vec::new();
+            let mut error: Option<String> = None;
+            while let Some(trozo) = flujo.next().await {
+                match trozo {
+                    Ok(t) => {
+                        datos.extend_from_slice(&t);
+                        if datos.len() > 128 * 1024 * 1024 {
+                            error = Some("descarga demasiado grande".into());
+                            break;
+                        }
+                    }
+                    Err(e) => { error = Some(format!("descarga interrumpida: {e}")); break; }
+                }
+            }
+            match error {
+                Some(e) => return serde_json::json!({"ok": false, "error": e}),
+                None => datos,
+            }
+        }
         Ok(r) => return serde_json::json!({"ok": false,
             "error": format!("descarga rechazada por el centro ({})", r.status())}),
         Err(e) => return serde_json::json!({"ok": false, "error": format!("sin conexión para descargar: {e}")}),
@@ -1113,7 +1144,7 @@ async fn procesar_comando(cfg: &Config,
             // el mismo task_id para que el centro lo conecte con la
             // petición API del usuario que lo pidió.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60);
+                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60).clamp(1, 1440);
                 let desde = (chrono::Utc::now()
                     - chrono::Duration::minutes(minutos)).to_rfc3339();
                 let mut series = serde_json::json!({"cpu": [], "ram": [], "disco": []});
@@ -1181,7 +1212,7 @@ async fn procesar_comando(cfg: &Config,
                 comando.get("task_id").and_then(|t| t.as_str()),
                 comando.get("servicio_id").and_then(|t| t.as_str()),
             ) {
-                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60);
+                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60).clamp(1, 1440);
                 let desde = (chrono::Utc::now()
                     - chrono::Duration::minutes(minutos)).to_rfc3339();
                 let mut series = serde_json::json!({"cpu": [], "ram": []});
