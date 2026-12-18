@@ -97,7 +97,11 @@ fn abrir_bd() -> rusqlite::Connection {
             instancias INTEGER NOT NULL,
             estado TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_servicios_historico ON servicios_historico(servicio_id, fecha);",
+        CREATE INDEX IF NOT EXISTS idx_servicios_historico ON servicios_historico(servicio_id, fecha);
+        CREATE TABLE IF NOT EXISTS configuracion_local (
+            clave TEXT PRIMARY KEY,
+            valor TEXT NOT NULL
+        );",
     ).expect("no se pudo crear la tabla de métricas");
     bd
 }
@@ -419,6 +423,20 @@ fn guardar_servicios(bd: &rusqlite::Connection, servicios: &[ServicioMonitorizad
     println!("Servicios a monitorizar actualizados: {}", servicios.len());
 }
 
+fn aplicaciones_activas(bd: &rusqlite::Connection) -> bool {
+    bd.query_row("SELECT valor FROM configuracion_local WHERE clave='aplicaciones_activas'",
+        [], |f| f.get::<_, String>(0)).map(|v| v == "1").unwrap_or(false)
+}
+
+fn guardar_aplicaciones_activas(bd: &rusqlite::Connection, activas: bool) {
+    let _ = bd.execute(
+        "INSERT OR REPLACE INTO configuracion_local (clave, valor) VALUES ('aplicaciones_activas', ?1)",
+        rusqlite::params![if activas { "1" } else { "0" }]);
+    println!("Monitorización de aplicaciones {}.",
+        if activas { "activada: se enviará la lista completa de procesos en cada ciclo" }
+        else { "desactivada" });
+}
+
 fn usuario_de(usuarios: &Users, proceso: &sysinfo::Process) -> String {
     proceso.user_id()
         .and_then(|uid| usuarios.get_user_by_id(uid))
@@ -526,6 +544,7 @@ async fn ejecutar_agente() {
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
     let bd = abrir_bd();
     let mut servicios = cargar_servicios(&bd);
+    let mut aplicaciones = aplicaciones_activas(&bd);
     if !servicios.is_empty() {
         println!("Recordados {} servicios a monitorizar desde el histórico local.", servicios.len());
     }
@@ -541,11 +560,11 @@ async fn ejecutar_agente() {
         tokio::select! {
             _ = intervalo.tick() => {
                 enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
-                                &mut servicios).await;
+                                &mut servicios, &mut aplicaciones).await;
             }
             Some(comando) = rx_comandos.recv() => {
                 procesar_comando(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
-                                 &mut servicios, &comando).await;
+                                 &mut servicios, &mut aplicaciones, &comando).await;
             }
         }
     }
@@ -590,6 +609,7 @@ async fn escucha_persistente(cfg: Config,
 async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
                           sistema: &mut System, usuarios: &Users, discos: &Disks,
                           servicios: &mut Vec<ServicioMonitorizado>,
+                          aplicaciones: &mut bool,
                           comando: &serde_json::Value) {
     match comando.get("tipo").and_then(|t| t.as_str()) {
         Some("list_processes") => {
@@ -693,6 +713,13 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     })).send().await;
             }
         }
+        Some("monitorizar_aplicaciones") => {
+            let activas = comando.get("activas").and_then(|v| v.as_bool()).unwrap_or(false);
+            if activas != *aplicaciones {
+                guardar_aplicaciones_activas(bd, activas);
+                *aplicaciones = activas;
+            }
+        }
         Some("monitorizar_procesos") => {
             if let Some(lista) = comando.get("servicios") {
                 if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
@@ -709,7 +736,8 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
 
 async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
                          sistema: &mut System, usuarios: &Users, discos: &Disks,
-                         servicios: &mut Vec<ServicioMonitorizado>) {
+                         servicios: &mut Vec<ServicioMonitorizado>,
+                         aplicaciones: &mut bool) {
     let (cpu, ram, disco) = medir(sistema, discos);
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     let fecha = chrono::Utc::now().to_rfc3339();
@@ -718,7 +746,7 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         rusqlite::params![fecha, cpu, ram, disco],
     );
     let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
-    let cuerpo = serde_json::json!({
+    let mut cuerpo = serde_json::json!({
         "token": cfg.token,
         "version": VERSION,
         "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
@@ -726,6 +754,11 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
                       "disco": (disco * 10.0).round() / 10.0 },
         "servicios": datos_servicios
     });
+    // Con aplicaciones monitorizadas, cada ciclo viaja la lista
+    // completa de procesos y el backend hace la correlación.
+    if *aplicaciones {
+        cuerpo["procesos"] = listar_procesos(sistema, usuarios);
+    }
     let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
         .json(&cuerpo).send().await;
     match envio {
@@ -736,6 +769,13 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
             if let Ok(datos) = resp.json::<serde_json::Value>().await {
                 if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
                     for comando in comandos.clone() {
+                        if comando.get("tipo").and_then(|t| t.as_str()) == Some("monitorizar_aplicaciones") {
+                            let activas = comando.get("activas").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if activas != *aplicaciones {
+                                guardar_aplicaciones_activas(bd, activas);
+                                *aplicaciones = activas;
+                            }
+                        }
                         if comando.get("tipo").and_then(|t| t.as_str()) == Some("monitorizar_procesos") {
                             if let Some(lista) = comando.get("servicios") {
                                 if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
