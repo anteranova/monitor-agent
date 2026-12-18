@@ -107,6 +107,16 @@ fn abrir_bd() -> rusqlite::Connection {
             servicio_id TEXT PRIMARY KEY,
             alias TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS discos_historico (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha TEXT NOT NULL,
+            montaje TEXT NOT NULL,
+            nombre TEXT NOT NULL DEFAULT '',
+            uso REAL NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            libre_bytes INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_discos_historico ON discos_historico(montaje, fecha);
         CREATE TABLE IF NOT EXISTS configuracion_local (
             clave TEXT PRIMARY KEY,
             valor TEXT NOT NULL
@@ -166,20 +176,84 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
     }
 }
 
-fn medir(sistema: &mut System, discos: &Disks) -> (f32, f32, f32) {
+struct DiscoMedido {
+    montaje: String,
+    nombre: String,
+    sistema_archivos: String,
+    total_bytes: u64,
+    libre_bytes: u64,
+    uso: f32,
+}
+
+/// Lista todos los discos/volúmenes reales del equipo: en Windows
+/// cada unidad (C:\\, D:\\...), en Linux cada sistema de archivos
+/// montado, sin pseudo-sistemas (tmpfs, proc, sysfs...) ni montajes
+/// duplicados del mismo dispositivo.
+fn listar_discos(discos: &mut Disks) -> Vec<DiscoMedido> {
+    discos.refresh(true);
+    const PSEUDO: &[&str] = &["tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
+        "cgroup2", "devpts", "mqueue", "shm", "overlay", "squashfs", "ramfs",
+        "autofs", "binfmt_misc", "debugfs", "tracefs", "securityfs", "pstore",
+        "efivarfs", "fusectl", "configfs", "hugetlbfs", "nsfs", "selinuxfs", "bpf", "erofs"];
+    let mut resultado: Vec<DiscoMedido> = Vec::new();
+    for disco in discos.list() {
+        let total = disco.total_space();
+        if total == 0 { continue; }
+        let fs = disco.file_system().to_string_lossy().to_lowercase();
+        if PSEUDO.contains(&fs.as_str()) { continue; }
+        let montaje = disco.mount_point().to_string_lossy().to_string();
+        if montaje.starts_with("/proc") || montaje.starts_with("/sys")
+            || montaje.starts_with("/dev") || montaje.starts_with("/run") {
+            continue;
+        }
+        let nombre = disco.name().to_string_lossy().to_string();
+        // Mismo dispositivo montado dos veces (bind mounts): quedarse
+        // con el montaje más representativo (/, /home, /mnt...).
+        let rango = |m: &str| if m == "/" { 0 }
+            else if m.starts_with("/home") { 1 }
+            else if m.starts_with("/mnt") || m.starts_with("/media") { 2 }
+            else { 3 };
+        if let Some(previo) = resultado.iter_mut()
+            .find(|d| d.nombre == nombre && d.total_bytes == total && !nombre.is_empty()) {
+            if (rango(&montaje), montaje.len()) < (rango(&previo.montaje), previo.montaje.len()) {
+                previo.montaje = montaje;
+            }
+            continue;
+        }
+        if resultado.iter().any(|d| d.montaje == montaje) { continue; }
+        let libre = disco.available_space();
+        resultado.push(DiscoMedido {
+            montaje,
+            nombre,
+            sistema_archivos: disco.file_system().to_string_lossy().to_string(),
+            total_bytes: total,
+            libre_bytes: libre,
+            uso: (total.saturating_sub(libre)) as f32 * 100.0 / total as f32,
+        });
+    }
+    // El disco del sistema primero (C:\\ o /), el resto por montaje.
+    resultado.sort_by(|a, b| {
+        let sistema = |m: &str| !(m == "/" || m.eq_ignore_ascii_case("C:\\"));
+        sistema(&a.montaje).cmp(&sistema(&b.montaje))
+            .then(a.montaje.cmp(&b.montaje))
+    });
+    resultado
+}
+
+fn medir(sistema: &mut System, discos: &mut Disks) -> (f32, f32, f32, Vec<DiscoMedido>) {
     sistema.refresh_cpu_usage();
     sistema.refresh_memory();
     let cpu = sistema.global_cpu_usage();
     let ram = if sistema.total_memory() > 0 {
         sistema.used_memory() as f32 * 100.0 / sistema.total_memory() as f32
     } else { 0.0 };
-    let (mut total, mut libre) = (0u64, 0u64);
-    for disco in discos.list() {
-        total += disco.total_space();
-        libre += disco.available_space();
-    }
+    let lista = listar_discos(discos);
+    // Agregado de todos los discos, como hasta ahora, para
+    // compatibilidad con lo que ya muestra ese único valor.
+    let total: u64 = lista.iter().map(|d| d.total_bytes).sum();
+    let libre: u64 = lista.iter().map(|d| d.libre_bytes).sum();
     let disco = if total > 0 { (total - libre) as f32 * 100.0 / total as f32 } else { 0.0 };
-    (cpu, ram, disco)
+    (cpu, ram, disco, lista)
 }
 
 #[cfg(windows)]
@@ -749,7 +823,7 @@ async fn ejecutar_agente() {
     }
     let mut sistema = System::new_all();
     let usuarios = Users::new_with_refreshed_list();
-    let discos = Disks::new_with_refreshed_list();
+    let mut discos = Disks::new_with_refreshed_list();
     sistema.refresh_cpu_usage();
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -758,7 +832,7 @@ async fn ejecutar_agente() {
     loop {
         tokio::select! {
             _ = intervalo.tick() => {
-                enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &discos,
+                enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &mut discos,
                                 &mut servicios, &mut aplicaciones).await;
             }
             Some(comando) = rx_comandos.recv() => {
@@ -1065,6 +1139,34 @@ async fn procesar_comando(cfg: &Config,
                         }
                     }
                 }
+                // Serie por disco: un cuadro por disco en la web.
+                let mut por_disco: Vec<serde_json::Value> = Vec::new();
+                if let Ok(mut stmt) = bd.prepare(
+                    "SELECT montaje, nombre, substr(fecha,1,16) AS minuto, \
+                     avg(uso), max(uso) FROM discos_historico \
+                     WHERE fecha >= ?1 GROUP BY montaje, minuto \
+                     ORDER BY montaje, minuto") {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde], |f| {
+                        Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                            f.get::<_, String>(2)?, f.get::<_, f64>(3)?,
+                            f.get::<_, f64>(4)?))
+                    }) {
+                        for fila in filas.flatten() {
+                            let (montaje, nombre, fecha, uso, uso_max) = fila;
+                            let redondea = |v: f64| (v * 10.0).round() / 10.0;
+                            if por_disco.last()
+                                .map(|d: &serde_json::Value| d["montaje"].as_str() != Some(&montaje))
+                                .unwrap_or(true) {
+                                por_disco.push(serde_json::json!({
+                                    "montaje": montaje, "nombre": nombre, "puntos": []}));
+                            }
+                            por_disco.last_mut().unwrap()["puntos"].as_array_mut().unwrap()
+                                .push(serde_json::json!({"fecha": fecha,
+                                    "valor": redondea(uso), "maximo": redondea(uso_max)}));
+                        }
+                    }
+                }
+                series["discos"] = serde_json::json!(por_disco);
                 println!("Task monitoring_history {task_id}: respondiendo con el histórico de {minutos} minutos.");
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": series}));
             }
@@ -1160,10 +1262,10 @@ async fn procesar_comando(cfg: &Config,
 async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
                          conectado: &std::sync::atomic::AtomicBool,
                          bd: &rusqlite::Connection,
-                         sistema: &mut System, usuarios: &Users, discos: &Disks,
+                         sistema: &mut System, usuarios: &Users, discos: &mut Disks,
                          servicios: &mut Vec<ServicioMonitorizado>,
                          aplicaciones: &mut bool) {
-    let (cpu, ram, disco) = medir(sistema, discos);
+    let (cpu, ram, disco, lista_discos) = medir(sistema, discos);
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     let fecha = chrono::Utc::now().to_rfc3339();
     // El historico local se guarda siempre, haya conexion o no.
@@ -1171,6 +1273,14 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         "INSERT INTO metricas (fecha, cpu, ram, disco) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![fecha, cpu, ram, disco],
     );
+    for d in &lista_discos {
+        let _ = bd.execute(
+            "INSERT INTO discos_historico (fecha, montaje, nombre, uso, total_bytes, libre_bytes) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![fecha, d.montaje, d.nombre, d.uso,
+                              d.total_bytes as i64, d.libre_bytes as i64],
+        );
+    }
     let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
     if !conectado.load(std::sync::atomic::Ordering::Relaxed) {
         // Sin conexion no se encolan metricas viejas: al reconectar
@@ -1181,7 +1291,15 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         "tipo": "metricas",
         "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
                       "ram": (ram * 10.0).round() / 10.0,
-                      "disco": (disco * 10.0).round() / 10.0 },
+                      "disco": (disco * 10.0).round() / 10.0,
+                      "discos": lista_discos.iter().map(|d| serde_json::json!({
+                          "montaje": d.montaje,
+                          "nombre": d.nombre,
+                          "sistema_archivos": d.sistema_archivos,
+                          "total_bytes": d.total_bytes,
+                          "libre_bytes": d.libre_bytes,
+                          "uso": (d.uso * 10.0).round() / 10.0
+                      })).collect::<Vec<_>>() },
         "servicios": datos_servicios,
         // Alias guardados solo en este agente; el centro los muestra
         // en memoria, no los persiste.
@@ -1195,6 +1313,6 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         cuerpo["servicios_sistema"] = listar_servicios_sistema();
     }
     if salida.send(cuerpo).is_ok() {
-        println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
+        println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
     }
 }
