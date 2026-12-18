@@ -19,11 +19,12 @@ struct Config {
 
 fn carpeta_datos() -> PathBuf {
     // Carpeta general, independiente de dónde esté el ejecutable.
+    if let Ok(dir) = std::env::var("FARANT_DATA_DIR") {
+        if !dir.is_empty() { return PathBuf::from(dir); }
+    }
     if cfg!(windows) {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
         PathBuf::from(base).join("Farant")
-    } else if std::env::var("FARANT_DATA_DIR").is_ok() {
-        PathBuf::from(std::env::var("FARANT_DATA_DIR").unwrap())
     } else {
         PathBuf::from("/etc/farant")
     }
@@ -106,6 +107,99 @@ fn abrir_bd() -> rusqlite::Connection {
     bd
 }
 
+// ===== Relevo entre versiones (auto-update, paso 1) =====
+// Pueden coexistir dos servicios de versiones distintas. Solo uno es
+// el activo: el que envía métricas, mantiene la escucha persistente y
+// responde tasks. El otro queda en espera vigilando.
+//
+// Quién manda se decide con un fichero de estado compartido en la
+// carpeta de datos (activo.json: versión, pid y latido). El activo
+// refresca su latido cada 5 s. Reglas:
+// - Sin estado o latido caducado (>30 s): quien lo vea reclama.
+// - Una versión más nueva en espera reclama tras 10 s de gracia; la
+//   anterior ve que el estado ya no es suyo y se retira a esperar
+//   (queda como rollback: si la nueva deja de latir, retoma).
+// - Versión igual o menor que la activa: espera sin tocar nada.
+// Así nunca hay dos enviando métricas ni dos escuchas peleándose.
+#[derive(Serialize, Deserialize, Clone)]
+struct EstadoActivo { version: String, pid: u32, latido: i64 }
+
+fn ruta_estado_activo() -> PathBuf { carpeta_datos().join("activo.json") }
+
+fn leer_estado_activo() -> Option<EstadoActivo> {
+    serde_json::from_str(&std::fs::read_to_string(ruta_estado_activo()).ok()?).ok()
+}
+
+fn escribir_estado_activo() {
+    let _ = std::fs::create_dir_all(carpeta_datos());
+    let estado = EstadoActivo {
+        version: VERSION.to_string(),
+        pid: std::process::id(),
+        latido: chrono::Utc::now().timestamp(),
+    };
+    let _ = std::fs::write(ruta_estado_activo(),
+        serde_json::to_string_pretty(&estado).unwrap());
+}
+
+/// Compara versiones "x.y.z" numéricamente.
+fn version_mayor(a: &str, b: &str) -> bool {
+    let partes = |v: &str| v.split('.')
+        .map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    partes(a) > partes(b)
+}
+
+fn sin_relevo() -> bool { std::env::var("FARANT_SIN_RELEVO").is_ok() }
+
+/// Espera hasta ser el activo y reclama el puesto escribiendo el
+/// estado. Devuelve cuando este proceso manda.
+async fn esperar_turno() {
+    if sin_relevo() { return; }
+    let mi_pid = std::process::id();
+    let mut esperando_desde: Option<std::time::Instant> = None;
+    loop {
+        let ahora = chrono::Utc::now().timestamp();
+        match leer_estado_activo() {
+            None => { escribir_estado_activo(); return; }
+            Some(e) if e.pid == mi_pid => { escribir_estado_activo(); return; }
+            Some(e) if ahora - e.latido > 30 => {
+                println!("El agente activo ({} pid {}) no late desde hace {} s. Tomando el relevo.",
+                    e.version, e.pid, ahora - e.latido);
+                escribir_estado_activo(); return;
+            }
+            Some(e) if version_mayor(VERSION, &e.version) => {
+                let desde = *esperando_desde.get_or_insert_with(std::time::Instant::now);
+                if desde.elapsed() >= std::time::Duration::from_secs(10) {
+                    println!("Versión {VERSION} más nueva que la activa ({}). Reclamando el puesto; la anterior queda en espera.",
+                        e.version);
+                    escribir_estado_activo(); return;
+                }
+            }
+            Some(e) => {
+                if esperando_desde.is_none() {
+                    println!("Agente {} (pid {}) activo. Esta versión ({VERSION}) queda en espera vigilando.",
+                        e.version, e.pid);
+                }
+                esperando_desde = Some(std::time::Instant::now());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// ¿Sigo siendo el activo? Refresca el latido si lo soy.
+fn sigo_activo() -> bool {
+    if sin_relevo() { return true; }
+    match leer_estado_activo() {
+        Some(e) if e.pid == std::process::id() => { escribir_estado_activo(); true }
+        _ => false,
+    }
+}
+
+fn nombre_servicio() -> String {
+    if cfg!(windows) { format!("FarantAgent-{VERSION}") }
+    else { format!("farant-agent-{VERSION}") }
+}
+
 #[derive(Deserialize)]
 struct RespuestaRegistro { estado: Option<String>, token: Option<String> }
 
@@ -161,25 +255,44 @@ fn medir(sistema: &mut System, discos: &Disks) -> (f32, f32, f32) {
 
 #[cfg(windows)]
 fn instalar_servicio_windows() {
-    // Doble clic: crear el servicio de sí mismo, arrancarlo y cerrarse.
+    // Doble clic: copiarse a la carpeta de datos con nombre versionado,
+    // crear el servicio FarantAgent-<version>, arrancarlo y cerrarse.
+    // El servicio antiguo sin versión se para y se borra (migración);
+    // otros servicios versionados se quedan: el relevo decide quién
+    // manda y la versión anterior sirve de rollback.
     let exe = std::env::current_exe().expect("ruta del ejecutable");
-    let bin = format!("\"{}\" --servicio", exe.display());
+    let destino_dir = carpeta_datos().join("bin");
+    let _ = std::fs::create_dir_all(&destino_dir);
+    let destino = destino_dir.join(format!("farant-agent-{VERSION}.exe"));
+    if exe != destino {
+        if let Err(e) = std::fs::copy(&exe, &destino) {
+            eprintln!("No se pudo copiar a {}: {e}. Ejecuta el ejecutable como administrador.", destino.display());
+            std::process::exit(1);
+        }
+    }
+    // Migración: fuera el servicio sin versión de antes de 0.5.8.
+    let _ = std::process::Command::new("sc.exe").args(["stop", "FarantAgent"]).output();
+    let _ = std::process::Command::new("sc.exe").args(["delete", "FarantAgent"]).output();
+    let nombre = nombre_servicio();
+    let bin = format!("\"{}\" --servicio", destino.display());
+    let display = format!("Farant Agent {VERSION}");
     let crear = std::process::Command::new("sc.exe")
-        .args(["create", "FarantAgent", "binPath=", &bin, "start=", "auto",
-               "DisplayName=", "Farant Agent"])
+        .args(["create", &nombre, "binPath=", &bin, "start=", "auto",
+               "DisplayName=", &display])
         .output();
     match crear {
-        Ok(salida) if salida.status.success() => println!("Servicio FarantAgent creado."),
-        Ok(_) => println!("El servicio ya existía, se actualiza la ruta."),
+        Ok(salida) if salida.status.success() => println!("Servicio {nombre} creado."),
+        Ok(_) => println!("El servicio {nombre} ya existía, se actualiza la ruta."),
         Err(e) => { eprintln!("No se pudo crear el servicio: {e}"); std::process::exit(1); }
     }
     let _ = std::process::Command::new("sc.exe")
-        .args(["config", "FarantAgent", "binPath=", &bin, "start=", "auto"]).output();
+        .args(["config", &nombre, "binPath=", &bin, "start=", "auto"]).output();
     let _ = std::process::Command::new("sc.exe")
-        .args(["description", "FarantAgent", "Agente de monitorización de Farant"]).output();
-    match std::process::Command::new("sc.exe").args(["start", "FarantAgent"]).output() {
-        Ok(salida) if salida.status.success() => println!("Servicio arrancado. Ya puedes cerrar esta ventana."),
-        _ => println!("Servicio creado. Arrancará solo con Windows."),
+        .args(["description", &nombre, "Agente de monitorización de Farant"]).output();
+    match std::process::Command::new("sc.exe").args(["start", &nombre]).output() {
+        Ok(salida) if salida.status.success() =>
+            println!("Servicio {nombre} arrancado. Ya puedes cerrar esta ventana."),
+        _ => println!("Servicio {nombre} creado. Arrancará solo con Windows. Si no arrancó, ejecútame como administrador."),
     }
 }
 
@@ -195,7 +308,7 @@ mod servicio_windows {
     define_windows_service!(ffi_service_main, service_main);
 
     pub fn ejecutar() {
-        service_dispatcher::start("FarantAgent", ffi_service_main)
+        service_dispatcher::start(crate::nombre_servicio(), ffi_service_main)
             .expect("no se pudo arrancar como servicio");
     }
 
@@ -208,7 +321,7 @@ mod servicio_windows {
                 _ => ServiceControlHandlerResult::NotImplemented,
             }
         };
-        let status_handle = service_control_handler::register("FarantAgent", handler)
+        let status_handle = service_control_handler::register(crate::nombre_servicio(), handler)
             .expect("registro del servicio");
         let estado = |state| ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -231,65 +344,75 @@ mod servicio_windows {
 
 #[cfg(windows)]
 fn desinstalar_servicio_windows() {
-    // --uninstall: parar y borrar el servicio. La configuracion y el
-    // historico local se conservan.
-    let consulta = std::process::Command::new("sc.exe").args(["query", "FarantAgent"]).output();
-    match consulta {
-        Ok(salida) if salida.status.success() => {}
-        Ok(salida) => {
-            let texto = String::from_utf8_lossy(&salida.stdout).to_string()
-                + &String::from_utf8_lossy(&salida.stderr);
-            if texto.contains("1060") {
-                println!("El servicio FarantAgent no estaba instalado. Nada que desinstalar.");
-                return;
-            }
-            eprintln!("No se pudo consultar el servicio. Ejecuta el ejecutable como administrador.");
-            std::process::exit(1);
-        }
-        Err(e) => { eprintln!("No se pudo ejecutar sc.exe: {e}"); std::process::exit(1); }
+    // --uninstall: parar y borrar el servicio sin versión y todos los
+    // versionados FarantAgent-<version>. La configuración y el
+    // histórico local se conservan.
+    let salida = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+               "Get-Service -Name 'FarantAgent*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name"])
+        .output();
+    let nombres: Vec<String> = match salida {
+        Ok(salida) => String::from_utf8_lossy(&salida.stdout)
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        Err(e) => { eprintln!("No se pudo listar servicios: {e}"); std::process::exit(1); }
+    };
+    if nombres.is_empty() {
+        println!("No había ningún servicio FarantAgent instalado. Nada que desinstalar.");
+        return;
     }
-    let _ = std::process::Command::new("sc.exe").args(["stop", "FarantAgent"]).output();
-    match std::process::Command::new("sc.exe").args(["delete", "FarantAgent"]).output() {
-        Ok(salida) if salida.status.success() =>
-            println!("Servicio FarantAgent desinstalado. La configuracion y el historico local se conservan."),
-        Ok(salida) => {
-            let texto = String::from_utf8_lossy(&salida.stdout).to_string()
-                + &String::from_utf8_lossy(&salida.stderr);
-            if texto.contains("5") || texto.to_lowercase().contains("denied") || texto.to_lowercase().contains("denegado") {
-                eprintln!("Sin permisos para borrar el servicio. Ejecuta el ejecutable como administrador.");
-            } else {
-                eprintln!("No se pudo borrar el servicio: {}", texto.trim());
+    for nombre in &nombres {
+        let _ = std::process::Command::new("sc.exe").args(["stop", nombre]).output();
+        match std::process::Command::new("sc.exe").args(["delete", nombre]).output() {
+            Ok(salida) if salida.status.success() => println!("Servicio {nombre} desinstalado."),
+            _ => {
+                eprintln!("Sin permisos para borrar {nombre}. Ejecuta el ejecutable como administrador.");
+                std::process::exit(1);
             }
-            std::process::exit(1);
         }
-        Err(e) => { eprintln!("No se pudo ejecutar sc.exe: {e}"); std::process::exit(1); }
     }
+    let _ = std::fs::remove_file(ruta_estado_activo());
+    println!("La configuración y el histórico local se conservan.");
 }
 
 #[cfg(not(windows))]
 fn desinstalar_servicio_systemd() {
-    // --uninstall: parar y borrar el servicio. La configuracion y el
-    // historico local se conservan.
-    let unidad = "/etc/systemd/system/farant-agent.service";
-    if !std::path::Path::new(unidad).exists() {
-        println!("El servicio farant-agent no estaba instalado. Nada que desinstalar.");
+    // --uninstall: parar y borrar la unidad sin versión y todas las
+    // versionadas farant-agent-<version>. La configuración y el
+    // histórico local se conservan.
+    let mut unidades: Vec<String> = Vec::new();
+    if let Ok(entradas) = std::fs::read_dir("/etc/systemd/system") {
+        for entrada in entradas.flatten() {
+            let nombre = entrada.file_name().to_string_lossy().to_string();
+            if nombre == "farant-agent.service"
+                || (nombre.starts_with("farant-agent-") && nombre.ends_with(".service")) {
+                unidades.push(nombre);
+            }
+        }
+    }
+    if unidades.is_empty() {
+        println!("No había ningún servicio farant-agent instalado. Nada que desinstalar.");
         return;
     }
-    match std::process::Command::new("systemctl").args(["disable", "--now", "farant-agent"]).output() {
-        Ok(salida) if salida.status.success() => {}
-        Ok(salida) => {
-            let texto = String::from_utf8_lossy(&salida.stderr).to_string();
-            eprintln!("No se pudo parar el servicio: {}. Ejecuta el ejecutable con sudo.", texto.trim());
+    for unidad in &unidades {
+        let servicio = unidad.trim_end_matches(".service");
+        match std::process::Command::new("systemctl").args(["disable", "--now", servicio]).output() {
+            Ok(salida) if salida.status.success() => {}
+            Ok(salida) => {
+                let texto = String::from_utf8_lossy(&salida.stderr).to_string();
+                eprintln!("No se pudo parar {servicio}: {}. Ejecuta el ejecutable con sudo.", texto.trim());
+                std::process::exit(1);
+            }
+            Err(e) => { eprintln!("No se pudo ejecutar systemctl: {e}"); std::process::exit(1); }
+        }
+        if let Err(e) = std::fs::remove_file(format!("/etc/systemd/system/{unidad}")) {
+            eprintln!("No se pudo borrar {unidad}: {e}. Ejecuta el ejecutable con sudo.");
             std::process::exit(1);
         }
-        Err(e) => { eprintln!("No se pudo ejecutar systemctl: {e}"); std::process::exit(1); }
-    }
-    if let Err(e) = std::fs::remove_file(unidad) {
-        eprintln!("No se pudo borrar {unidad}: {e}. Ejecuta el ejecutable con sudo.");
-        std::process::exit(1);
+        println!("Servicio {servicio} desinstalado.");
     }
     let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
-    println!("Servicio farant-agent desinstalado. La configuracion y el historico local se conservan.");
+    let _ = std::fs::remove_file(ruta_estado_activo());
+    println!("La configuración y el histórico local se conservan.");
 }
 
 fn main() {
@@ -341,16 +464,23 @@ fn instalar_servicio_systemd() {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755));
     }
+    // Migración: fuera la unidad sin versión de antes de 0.5.8. Otras
+    // unidades versionadas se quedan: el relevo decide quién manda y
+    // la versión anterior sirve de rollback.
+    let _ = std::process::Command::new("systemctl")
+        .args(["disable", "--now", "farant-agent"]).output();
+    let _ = std::fs::remove_file("/etc/systemd/system/farant-agent.service");
+    let nombre = nombre_servicio();
     let unidad = format!(
-        "[Unit]\nDescription=Farant Agent\nAfter=network-online.target\nWants=network-online.target\n\n         [Service]\nExecStart={destino} --servicio\nRestart=always\nRestartSec=5\n\n         [Install]\nWantedBy=multi-user.target\n");
-    if let Err(e) = std::fs::write("/etc/systemd/system/farant-agent.service", unidad) {
+        "[Unit]\nDescription=Farant Agent {VERSION}\nAfter=network-online.target\nWants=network-online.target\n\n         [Service]\nExecStart={destino} --servicio\nRestart=always\nRestartSec=5\n\n         [Install]\nWantedBy=multi-user.target\n");
+    if let Err(e) = std::fs::write(format!("/etc/systemd/system/{nombre}.service"), unidad) {
         eprintln!("No se pudo crear el servicio: {e}. Ejecútalo con sudo.");
         std::process::exit(1);
     }
     let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
-    match std::process::Command::new("systemctl").args(["enable", "--now", "farant-agent"]).status() {
-        Ok(estado) if estado.success() => println!("Servicio farant-agent creado y arrancado. Ya queda corriendo como servicio."),
-        _ => { eprintln!("El servicio se creó pero no arrancó; revisa: systemctl status farant-agent"); std::process::exit(1); }
+    match std::process::Command::new("systemctl").args(["enable", "--now", &nombre]).status() {
+        Ok(estado) if estado.success() => println!("Servicio {nombre} creado y arrancado. Ya queda corriendo como servicio."),
+        _ => { eprintln!("El servicio se creó pero no arrancó; revisa: systemctl status {nombre}"); std::process::exit(1); }
     }
 }
 
@@ -601,6 +731,17 @@ fn medir_servicios(sistema: &System, usuarios: &Users, bd: &rusqlite::Connection
 }
 
 async fn ejecutar_agente() {
+    // Relevo: solo una versión manda. Si otra más nueva reclama el
+    // puesto, esta se retira a esperar y retoma si la nueva deja de
+    // latir (rollback).
+    loop {
+        esperar_turno().await;
+        ejecutar_activo().await;
+        println!("Otra versión ha tomado el relevo. Quedando en espera.");
+    }
+}
+
+async fn ejecutar_activo() {
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     let cliente = reqwest::Client::new();
 
@@ -635,10 +776,10 @@ async fn ejecutar_agente() {
     //    polling). Los comandos llegan al bucle principal por un canal.
     let (tx_comandos, mut rx_comandos) =
         tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-    {
+    let escucha = {
         let cfg_escucha = cfg.clone();
-        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await });
-    }
+        tokio::spawn(async move { escucha_persistente(cfg_escucha, tx_comandos).await })
+    };
 
     // 3) Bucle de monitorización cada 10 segundos. Los servicios a
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
@@ -656,8 +797,15 @@ async fn ejecutar_agente() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     println!("Farant Agent {VERSION} en marcha. Escucha persistente activa; enviando consumos cada 10 segundos.");
     let mut intervalo = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut latido = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         tokio::select! {
+            _ = latido.tick() => {
+                if !sigo_activo() {
+                    escucha.abort();
+                    return;
+                }
+            }
             _ = intervalo.tick() => {
                 enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
                                 &mut servicios, &mut aplicaciones).await;
@@ -908,5 +1056,18 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         }
         Ok(resp) => eprintln!("El centro respondió {}", resp.status()),
         Err(e) => eprintln!("Sin conexión con el centro: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::version_mayor;
+    #[test]
+    fn comparar_versiones() {
+        assert!(version_mayor("0.5.8", "0.5.7"));
+        assert!(version_mayor("0.6.0", "0.5.9"));
+        assert!(version_mayor("1.0.0", "0.9.9"));
+        assert!(!version_mayor("0.5.7", "0.5.8"));
+        assert!(!version_mayor("0.5.8", "0.5.8"));
     }
 }
