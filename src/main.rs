@@ -103,6 +103,10 @@ fn abrir_bd() -> rusqlite::Connection {
             estado TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_servicios_historico ON servicios_historico(servicio_id, fecha);
+        CREATE TABLE IF NOT EXISTS alias_local (
+            servicio_id TEXT PRIMARY KEY,
+            alias TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS configuracion_local (
             clave TEXT PRIMARY KEY,
             valor TEXT NOT NULL
@@ -467,6 +471,49 @@ fn guardar_servicios(bd: &rusqlite::Connection, servicios: &[ServicioMonitorizad
             rusqlite::params![sv.id, sv.nombre, sv.exe, sv.usuario]);
     }
     println!("Servicios a monitorizar actualizados: {}", servicios.len());
+}
+
+/// Alias de visibilidad de servicios/aplicaciones. Viven SOLO aqui,
+/// en el SQLite del agente: el centro los recibe en cada ciclo para
+/// mostrarlos, pero nunca los guarda en su base de datos.
+fn cargar_alias(bd: &rusqlite::Connection) -> serde_json::Value {
+    let mut mapa = serde_json::Map::new();
+    if let Ok(mut stmt) = bd.prepare("SELECT servicio_id, alias FROM alias_local") {
+        if let Ok(filas) = stmt.query_map([], |f| Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?))) {
+            for fila in filas.flatten() {
+                mapa.insert(fila.0, serde_json::json!(fila.1));
+            }
+        }
+    }
+    serde_json::Value::Object(mapa)
+}
+
+fn guardar_alias(bd: &rusqlite::Connection, servicio_id: &str, alias: &str) {
+    let alias = alias.trim();
+    if alias.is_empty() {
+        let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
+            rusqlite::params![servicio_id]);
+        println!("Alias borrado para el servicio {servicio_id}.");
+    } else {
+        let _ = bd.execute(
+            "INSERT OR REPLACE INTO alias_local (servicio_id, alias) VALUES (?1,?2)",
+            rusqlite::params![servicio_id, alias]);
+        println!("Alias guardado en el agente para el servicio {servicio_id}: {alias}");
+    }
+}
+
+/// Olvida un servicio/aplicacion: deja de monitorizarlo y borra su
+/// alias e historico locales.
+fn olvidar_servicio(bd: &rusqlite::Connection,
+                    servicios: &mut Vec<ServicioMonitorizado>, servicio_id: &str) {
+    servicios.retain(|sv| sv.id != servicio_id);
+    let _ = bd.execute("DELETE FROM servicios_monitorizados WHERE id=?1",
+        rusqlite::params![servicio_id]);
+    let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
+        rusqlite::params![servicio_id]);
+    let _ = bd.execute("DELETE FROM servicios_historico WHERE servicio_id=?1",
+        rusqlite::params![servicio_id]);
+    println!("Servicio {servicio_id} olvidado: ya no se monitoriza.");
 }
 
 fn aplicaciones_activas(bd: &rusqlite::Connection) -> bool {
@@ -877,6 +924,27 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     })).send().await;
             }
         }
+        Some("set_alias") => {
+            // Task: guarda el alias SOLO en el SQLite local y responde
+            // para que la API que esperaba confirme al usuario.
+            if let Some(servicio_id) = comando.get("servicio_id").and_then(|v| v.as_str()) {
+                let alias = comando.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+                guardar_alias(bd, servicio_id, alias);
+                if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                    let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
+                        .json(&serde_json::json!({
+                            "token": cfg.token, "task_id": task_id,
+                            "resultado": {"ok": true, "servicio_id": servicio_id,
+                                          "alias": alias.trim()}
+                        })).send().await;
+                }
+            }
+        }
+        Some("olvidar_servicio") => {
+            if let Some(servicio_id) = comando.get("servicio_id").and_then(|v| v.as_str()) {
+                olvidar_servicio(bd, servicios, servicio_id);
+            }
+        }
         Some("monitorizar_aplicaciones") => {
             let activas = comando.get("activas").and_then(|v| v.as_bool()).unwrap_or(false);
             if activas != *aplicaciones {
@@ -916,7 +984,10 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
                       "ram": (ram * 10.0).round() / 10.0,
                       "disco": (disco * 10.0).round() / 10.0 },
-        "servicios": datos_servicios
+        "servicios": datos_servicios,
+        // Alias guardados solo en este agente; el centro los muestra
+        // en memoria, no los persiste.
+        "alias": cargar_alias(bd)
     });
     // Con aplicaciones monitorizadas, cada ciclo viaja la lista
     // completa de procesos y la de servicios del sistema; el backend
@@ -931,27 +1002,13 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         Ok(resp) if resp.status().is_success() => {
             println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}%");
             // Compatibilidad: si el centro entrega comandos en la
-            // respuesta de datos (agente sin escucha), se procesan igual.
+            // respuesta de datos (agente sin escucha), se procesan
+            // igual que los de la escucha persistente.
             if let Ok(datos) = resp.json::<serde_json::Value>().await {
                 if let Some(comandos) = datos.get("comandos").and_then(|c| c.as_array()) {
                     for comando in comandos.clone() {
-                        if comando.get("tipo").and_then(|t| t.as_str()) == Some("monitorizar_aplicaciones") {
-                            let activas = comando.get("activas").and_then(|v| v.as_bool()).unwrap_or(false);
-                            if activas != *aplicaciones {
-                                guardar_aplicaciones_activas(bd, activas);
-                                *aplicaciones = activas;
-                            }
-                        }
-                        if comando.get("tipo").and_then(|t| t.as_str()) == Some("monitorizar_procesos") {
-                            if let Some(lista) = comando.get("servicios") {
-                                if let Ok(nuevos) = serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone()) {
-                                    if nuevos != *servicios {
-                                        guardar_servicios(bd, &nuevos);
-                                        *servicios = nuevos;
-                                    }
-                                }
-                            }
-                        }
+                        procesar_comando(cliente, cfg, bd, sistema, usuarios, discos,
+                                         servicios, aplicaciones, &comando).await;
                     }
                 }
             }
