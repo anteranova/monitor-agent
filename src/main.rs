@@ -541,7 +541,7 @@ async fn ejecutar_agente() {
         tokio::select! {
             _ = intervalo.tick() => {
                 enviar_metricas(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
-                                &mut servicios, None).await;
+                                &mut servicios).await;
             }
             Some(comando) = rx_comandos.recv() => {
                 procesar_comando(&cliente, &cfg, &bd, &mut sistema, &usuarios, &discos,
@@ -592,21 +592,23 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                           servicios: &mut Vec<ServicioMonitorizado>,
                           comando: &serde_json::Value) {
     match comando.get("tipo").and_then(|t| t.as_str()) {
-        Some("listar_procesos") => {
-            // Respuesta inmediata por el canal de datos, sin esperar al
-            // ciclo de métricas.
-            println!("Comando recibido por la escucha: listar procesos. Respondiendo al instante.");
-            let t0 = std::time::Instant::now();
-            sistema.refresh_cpu_usage();
-            sistema.refresh_processes(ProcessesToUpdate::All, true);
-            let procesos = listar_procesos(sistema, usuarios);
-            // Respuesta ligera: solo la lista, sin medir servicios ni
-            // historicos, para que llegue lo antes posible.
-            let _ = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
-                .json(&serde_json::json!({
-                    "token": cfg.token, "version": VERSION, "procesos": procesos
-                })).send().await;
-            println!("Lista de procesos enviada en {} ms.", t0.elapsed().as_millis());
+        Some("list_processes") => {
+            // Task: lista de procesos en ejecución. Se responde en
+            // cuanto está, por /api/agente/task/respuesta con el
+            // task_id, y el centro la entrega a la petición API que
+            // estaba esperando. Sin sondeo.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let t0 = std::time::Instant::now();
+                sistema.refresh_cpu_usage();
+                sistema.refresh_processes(ProcessesToUpdate::All, true);
+                let procesos = listar_procesos(sistema, usuarios);
+                println!("Task list_processes {task_id}: respondiendo con {} procesos en {} ms.",
+                    procesos.as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis());
+                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
+                    .json(&serde_json::json!({
+                        "token": cfg.token, "task_id": task_id, "resultado": procesos
+                    })).send().await;
+            }
         }
         Some("monitoring_history") => {
             // Task: histórico de la última hora desde el SQLite local,
@@ -707,8 +709,7 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
 
 async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite::Connection,
                          sistema: &mut System, usuarios: &Users, discos: &Disks,
-                         servicios: &mut Vec<ServicioMonitorizado>,
-                         procesos: Option<serde_json::Value>) {
+                         servicios: &mut Vec<ServicioMonitorizado>) {
     let (cpu, ram, disco) = medir(sistema, discos);
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     let fecha = chrono::Utc::now().to_rfc3339();
@@ -717,7 +718,7 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         rusqlite::params![fecha, cpu, ram, disco],
     );
     let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
-    let mut cuerpo = serde_json::json!({
+    let cuerpo = serde_json::json!({
         "token": cfg.token,
         "version": VERSION,
         "metricas": { "cpu": (cpu * 10.0).round() / 10.0,
@@ -725,9 +726,6 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
                       "disco": (disco * 10.0).round() / 10.0 },
         "servicios": datos_servicios
     });
-    if let Some(procesos) = procesos {
-        cuerpo["procesos"] = procesos;
-    }
     let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
         .json(&cuerpo).send().await;
     match envio {
