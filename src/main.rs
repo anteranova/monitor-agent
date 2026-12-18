@@ -273,22 +273,10 @@ mod servicio_windows {
 
 #[cfg(windows)]
 fn desinstalar_servicio_windows() {
-    // --uninstall: parar y borrar el servicio sin versión y todos los
-    // versionados FarantAgent-<version>. La configuración y el
-    // histórico local se conservan.
-    let salida = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-               "Get-Service -Name 'FarantAgent*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name"])
-        .output();
-    let nombres: Vec<String> = match salida {
-        Ok(salida) => String::from_utf8_lossy(&salida.stdout)
-            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
-        Err(e) => { eprintln!("No se pudo listar servicios: {e}"); std::process::exit(1); }
-    };
-    if nombres.is_empty() {
-        println!("No había ningún servicio FarantAgent instalado. Nada que desinstalar.");
-        return;
-    }
+    // --uninstall: parar y borrar solo el servicio de esta versión
+    // (FarantAgent-<version>); las demás versiones conviven y no se
+    // tocan. La configuración y el histórico local se conservan.
+    let nombres: Vec<String> = vec![format!("FarantAgent-{VERSION}")];
     for nombre in &nombres {
         let _ = std::process::Command::new("sc.exe").args(["stop", nombre]).output();
         match std::process::Command::new("sc.exe").args(["delete", nombre]).output() {
@@ -305,23 +293,15 @@ fn desinstalar_servicio_windows() {
 
 #[cfg(not(windows))]
 fn desinstalar_servicio_systemd() {
-    // --uninstall: parar y borrar la unidad sin versión y todas las
-    // versionadas farant-agent-<version>. La configuración y el
-    // histórico local se conservan.
-    let mut unidades: Vec<String> = Vec::new();
-    if let Ok(entradas) = std::fs::read_dir("/etc/systemd/system") {
-        for entrada in entradas.flatten() {
-            let nombre = entrada.file_name().to_string_lossy().to_string();
-            if nombre == "farant-agent.service"
-                || (nombre.starts_with("farant-agent-") && nombre.ends_with(".service")) {
-                unidades.push(nombre);
-            }
-        }
-    }
-    if unidades.is_empty() {
-        println!("No había ningún servicio farant-agent instalado. Nada que desinstalar.");
+    // --uninstall: parar y borrar solo la unidad de esta versión
+    // (farant-agent-<version>); las demás versiones conviven y no se
+    // tocan. La configuración y el histórico local se conservan.
+    let unidad_propia = format!("farant-agent-{VERSION}.service");
+    if !std::path::Path::new(&format!("/etc/systemd/system/{unidad_propia}")).exists() {
+        println!("No había servicio farant-agent-{VERSION} instalado. Nada que desinstalar.");
         return;
     }
+    let unidades: Vec<String> = vec![unidad_propia];
     for unidad in &unidades {
         let servicio = unidad.trim_end_matches(".service");
         match std::process::Command::new("systemctl").args(["disable", "--now", servicio]).output() {
@@ -337,7 +317,7 @@ fn desinstalar_servicio_systemd() {
             eprintln!("No se pudo borrar {unidad}: {e}. Ejecuta el ejecutable con sudo.");
             std::process::exit(1);
         }
-        println!("Servicio {servicio} desinstalado.");
+        println!("Servicio {servicio} desinstalado. Las demás versiones no se han tocado.");
     }
     let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
     let _ = std::fs::remove_file(carpeta_datos().join("activo.json")); // resto del relevo de 0.5.8
