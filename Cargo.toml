@@ -1,6 +1,6 @@
 [package]
 name = "farant-agent"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = "0.4"
 futures-util = "0.3"
 bytes = "1"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

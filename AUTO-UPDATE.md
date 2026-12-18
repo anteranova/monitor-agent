@@ -59,3 +59,19 @@ que las dos versiones escriban sin pelearse.
    anterior automáticamente y se marca la versión como mala para no
    reintentar en bucle.
 5. Limpieza: nunca más de dos versiones instaladas.
+
+## Auto-update lanzado desde el panel de soporte (0.7.2)
+
+Implementado: desde support.farant.es (solo administrator) se lanza
+por servidor o a todos la orden de actualizar a una versión o
+desinstalar una versión. La orden vive en `ordenes_agente` y el centro
+la entrega como task (`actualizar_agente` / `desinstalar_agente`) a la
+conexión prioritaria. Actualizar lleva enlace de descarga y checksum
+SHA-256: el agente descarga, verifica y solo si coincide ejecuta el
+nuevo ejecutable para instalar su servicio; la versión anterior sigue
+corriendo sin notar nada. Desinstalar ejecuta `--uninstall` con el
+ejecutable de esa versión y después lo borra (si es la propia, un
+auxiliar desacoplado lo hace tras responder). Flujo: probar una
+versión en algunos servidores, instalarla en todos y, tras un tiempo
+de gracia, borrar la antigua en todos. Requiere agente >= 0.7.2 en el
+servidor para recibir la orden.

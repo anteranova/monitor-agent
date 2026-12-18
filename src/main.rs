@@ -762,7 +762,7 @@ async fn ejecutar_agente() {
                                 &mut servicios, &mut aplicaciones).await;
             }
             Some(comando) = rx_comandos.recv() => {
-                procesar_comando(&tx_salida, &bd, &mut sistema, &usuarios, &discos,
+                procesar_comando(&cfg, &tx_salida, &bd, &mut sistema, &usuarios, &discos,
                                  &mut servicios, &mut aplicaciones, &comando).await;
             }
         }
@@ -852,7 +852,152 @@ async fn conexion_persistente(
     }
 }
 
-async fn procesar_comando(salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+
+/// Ruta donde vive el ejecutable de una versión instalada: en Windows
+/// la carpeta bin de datos, en Linux /usr/local/bin. Es donde lo deja
+/// la instalación y de donde --uninstall lo borra después.
+fn ruta_ejecutable_version(version: &str) -> PathBuf {
+    if cfg!(windows) {
+        carpeta_datos().join("bin").join(format!("farant-agent-{version}.exe"))
+    } else {
+        PathBuf::from(format!("/usr/local/bin/farant-agent-{version}"))
+    }
+}
+
+fn version_valida(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 32
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Task actualizar_agente: descarga la nueva versión del enlace que
+/// manda el centro, verifica su SHA-256 contra el checksum del task y
+/// solo si coincide la guarda y la ejecuta para que instale su
+/// servicio. Si el checksum no coincide no se escribe ni se ejecuta
+/// nada. Esta versión sigue funcionando sin notar nada.
+async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> serde_json::Value {
+    let version = comando.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let checksum = comando.get("checksum_sha256").and_then(|v| v.as_str())
+        .unwrap_or("").to_lowercase();
+    let url = comando.get("url_descarga").and_then(|v| v.as_str()).unwrap_or("");
+    if !version_valida(version) || checksum.len() != 64 || url.is_empty() {
+        return serde_json::json!({"ok": false, "error": "task de actualización incompleto"});
+    }
+    let sistema = if cfg!(windows) { "windows" } else { "linux" };
+    let cliente = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300)).build() {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({"ok": false, "error": format!("cliente HTTP: {e}")}),
+    };
+    let respuesta = cliente.post(url)
+        .json(&serde_json::json!({"token": cfg.token, "sistema": sistema, "version": version}))
+        .send().await;
+    let binario = match respuesta {
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(b) => b,
+            Err(e) => return serde_json::json!({"ok": false, "error": format!("descarga interrumpida: {e}")}),
+        },
+        Ok(r) => return serde_json::json!({"ok": false,
+            "error": format!("descarga rechazada por el centro ({})", r.status())}),
+        Err(e) => return serde_json::json!({"ok": false, "error": format!("sin conexión para descargar: {e}")}),
+    };
+    use sha2::Digest;
+    let calculado = format!("{:x}", sha2::Sha256::digest(&binario));
+    if calculado != checksum {
+        eprintln!("Actualización a {version} rechazada: el checksum no coincide.");
+        return serde_json::json!({"ok": false, "version": version,
+            "error": "el checksum del ejecutable descargado no coincide; no se ha ejecutado nada"});
+    }
+    let destino = ruta_ejecutable_version(version);
+    if let Some(dir) = destino.parent() { let _ = std::fs::create_dir_all(dir); }
+    if let Err(e) = std::fs::write(&destino, &binario) {
+        return serde_json::json!({"ok": false, "error": format!("no se pudo guardar en {}: {e}", destino.display())});
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755));
+    }
+    // Ejecutarlo instala su servicio versionado y se cierra; esta
+    // versión sigue corriendo y el centro priorizará la nueva.
+    match std::process::Command::new(&destino).output() {
+        Ok(salida) if salida.status.success() => {
+            println!("Actualización: servicio de la versión {version} instalado.");
+            serde_json::json!({"ok": true, "version": version,
+                "detalle": "descargado, checksum verificado y servicio instalado"})
+        }
+        Ok(salida) => serde_json::json!({"ok": false, "version": version,
+            "error": format!("el instalador de {version} falló: {}",
+                String::from_utf8_lossy(&salida.stderr).trim())}),
+        Err(e) => serde_json::json!({"ok": false, "version": version,
+            "error": format!("no se pudo ejecutar el instalador: {e}")}),
+    }
+}
+
+/// Task desinstalar_agente: ejecuta --uninstall con el ejecutable de
+/// esa versión (solo desinstala su propio servicio) y después borra
+/// el ejecutable. Si es esta misma versión, se responde primero y un
+/// proceso auxiliar hace el trabajo unos segundos después, cuando la
+/// respuesta ya ha salido.
+fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
+    let version = comando.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    if !version_valida(version) {
+        return serde_json::json!({"ok": false, "error": "versión no válida"});
+    }
+    let exe = ruta_ejecutable_version(version);
+    if !exe.exists() {
+        return serde_json::json!({"ok": true, "version": version,
+            "detalle": "esa versión no estaba instalada en este servidor"});
+    }
+    if version == VERSION {
+        // Desinstalarse a uno mismo: auxiliar desacoplado que espera a
+        // que respondamos, ejecuta --uninstall y borra el ejecutable.
+        #[cfg(windows)]
+        let lanzado = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+                   &format!("Start-Sleep 3; & '{}' --uninstall; Start-Sleep 2; Remove-Item -Force '{}'",
+                            exe.display(), exe.display())])
+            .spawn();
+        #[cfg(not(windows))]
+        // systemd-run lo saca del cgroup de este servicio: si no, al
+        // parar el servicio systemd mataria tambien al auxiliar antes
+        // de borrar el ejecutable.
+        let lanzado = std::process::Command::new("systemd-run")
+            .args(["--collect", &format!("--unit=farant-desinstalar-{version}"),
+                   "sh", "-c", &format!("sleep 3; '{}' --uninstall; rm -f '{}'",
+                                        exe.display(), exe.display())])
+            .spawn()
+            .or_else(|_| std::process::Command::new("sh")
+                .args(["-c", &format!("sleep 3; '{}' --uninstall; rm -f '{}'",
+                                      exe.display(), exe.display())])
+                .spawn());
+        return match lanzado {
+            Ok(_) => serde_json::json!({"ok": true, "version": version,
+                "detalle": "desinstalación de esta versión lanzada"}),
+            Err(e) => serde_json::json!({"ok": false, "version": version,
+                "error": format!("no se pudo lanzar la desinstalación: {e}")}),
+        };
+    }
+    let salida = std::process::Command::new(&exe).arg("--uninstall").output();
+    match salida {
+        Ok(s) if s.status.success() => {
+            let borrado = std::fs::remove_file(&exe).is_ok() || !exe.exists();
+            println!("Versión {version} desinstalada y ejecutable {}.",
+                     if borrado { "borrado" } else { "no borrado" });
+            serde_json::json!({"ok": borrado, "version": version,
+                "detalle": if borrado { "servicio desinstalado y ejecutable borrado" }
+                           else { "servicio desinstalado pero no se pudo borrar el ejecutable" }})
+        }
+        Ok(s) => serde_json::json!({"ok": false, "version": version,
+            "error": format!("--uninstall de {version} falló: {}",
+                String::from_utf8_lossy(&s.stderr).trim())}),
+        Err(e) => serde_json::json!({"ok": false, "version": version,
+            "error": format!("no se pudo ejecutar --uninstall: {e}")}),
+    }
+}
+
+async fn procesar_comando(cfg: &Config,
+                          salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
                           bd: &rusqlite::Connection,
                           sistema: &mut System, usuarios: &Users, _discos: &Disks,
                           servicios: &mut Vec<ServicioMonitorizado>,
@@ -994,6 +1139,18 @@ async fn procesar_comando(salida: &tokio::sync::mpsc::UnboundedSender<serde_json
                         *servicios = nuevos;
                     }
                 }
+            }
+        }
+        Some("actualizar_agente") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = tarea_actualizar_agente(cfg, comando).await;
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("desinstalar_agente") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = tarea_desinstalar_agente(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
         _ => {}
