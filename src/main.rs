@@ -433,7 +433,7 @@ fn guardar_aplicaciones_activas(bd: &rusqlite::Connection, activas: bool) {
         "INSERT OR REPLACE INTO configuracion_local (clave, valor) VALUES ('aplicaciones_activas', ?1)",
         rusqlite::params![if activas { "1" } else { "0" }]);
     println!("Monitorización de aplicaciones {}.",
-        if activas { "activada: se enviará la lista completa de procesos en cada ciclo" }
+        if activas { "activada: se enviarán procesos y servicios del sistema en cada ciclo" }
         else { "desactivada" });
 }
 
@@ -458,6 +458,106 @@ fn listar_procesos(sistema: &System, usuarios: &Users) -> serde_json::Value {
     lista.sort_by(|a, b| b["cpu"].as_f64().unwrap_or(0.0)
         .partial_cmp(&a["cpu"].as_f64().unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
     lista.truncate(2000);
+    serde_json::Value::Array(lista)
+}
+
+
+/// Normaliza el estado de un servicio del sistema a un vocabulario
+/// común Windows/Linux: corriendo, parado, pausado, arrancando,
+/// deteniendose o desconocido.
+fn estado_servicio_normalizado(original: &str) -> &'static str {
+    match original.trim().to_lowercase().as_str() {
+        "running" | "active" => "corriendo",
+        "stopped" | "inactive" | "dead" => "parado",
+        "paused" => "pausado",
+        "start pending" | "activating" => "arrancando",
+        "stop pending" | "deactivating" => "deteniendose",
+        "failed" => "parado",
+        _ => "desconocido",
+    }
+}
+
+fn tipo_inicio_normalizado(original: &str) -> &'static str {
+    match original.trim().to_lowercase().as_str() {
+        "auto" | "automatic" | "enabled" | "enabled-runtime" => "automatico",
+        "manual" | "static" | "indirect" | "generated" | "transient" => "manual",
+        "disabled" | "masked" | "masked-runtime" => "deshabilitado",
+        _ => "desconocido",
+    }
+}
+
+/// Lista todos los servicios del sistema operativo con su estado.
+/// Windows: Win32_Service vía PowerShell (nombre, visible, estado,
+/// tipo de inicio y PID). Linux: systemd (unidad, descripción,
+/// estado activo/sub, tipo de inicio y PID principal). El backend
+/// correlaciona esta lista con los procesos de cada aplicación
+/// reconocida; así se ve, por ejemplo, PostgreSQL parado en
+/// servicios pero con el proceso corriendo.
+#[cfg(windows)]
+fn listar_servicios_sistema() -> serde_json::Value {
+    let salida = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+               "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,ProcessId | ConvertTo-Json -Compress"])
+        .output();
+    let Ok(salida) = salida else { return serde_json::json!([]) };
+    if !salida.status.success() { return serde_json::json!([]) }
+    let texto = String::from_utf8_lossy(&salida.stdout);
+    let datos: serde_json::Value = serde_json::from_str(texto.trim())
+        .unwrap_or_else(|_| serde_json::json!([]));
+    // ConvertTo-Json devuelve objeto si solo hay un servicio.
+    let lista = match datos { serde_json::Value::Array(a) => a, otro => vec![otro] };
+    serde_json::Value::Array(lista.iter().map(|sv| {
+        let estado_original = sv.get("State").and_then(|v| v.as_str()).unwrap_or("");
+        let inicio_original = sv.get("StartMode").and_then(|v| v.as_str()).unwrap_or("");
+        serde_json::json!({
+            "nombre": sv.get("Name").and_then(|v| v.as_str()).unwrap_or(""),
+            "nombre_visible": sv.get("DisplayName").and_then(|v| v.as_str()).unwrap_or(""),
+            "estado": estado_servicio_normalizado(estado_original),
+            "estado_original": estado_original,
+            "tipo_inicio": tipo_inicio_normalizado(inicio_original),
+            "pid": sv.get("ProcessId").and_then(|v| v.as_u64()).unwrap_or(0),
+        })
+    }).collect())
+}
+
+#[cfg(not(windows))]
+fn listar_servicios_sistema() -> serde_json::Value {
+    let salida = std::process::Command::new("systemctl")
+        .args(["show", "--all", "--type=service",
+               "-p", "Id", "-p", "Description", "-p", "ActiveState",
+               "-p", "SubState", "-p", "UnitFileState", "-p", "MainPID"])
+        .output();
+    let Ok(salida) = salida else { return serde_json::json!([]) };
+    if !salida.status.success() { return serde_json::json!([]) }
+    let texto = String::from_utf8_lossy(&salida.stdout);
+    let mut lista = Vec::new();
+    for bloque in texto.split("\n\n") {
+        let mut campos = std::collections::HashMap::new();
+        for linea in bloque.lines() {
+            if let Some((k, v)) = linea.split_once('=') {
+                campos.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        let Some(id) = campos.get("Id") else { continue };
+        if id.is_empty() { continue; }
+        let nombre = id.strip_suffix(".service").unwrap_or(id).to_string();
+        let activo = campos.get("ActiveState").cloned().unwrap_or_default();
+        let sub = campos.get("SubState").cloned().unwrap_or_default();
+        let estado_original = if sub.is_empty() { activo.clone() }
+            else { format!("{activo}/{sub}") };
+        // Un servicio activo pero "exited" (oneshot) no está corriendo.
+        let estado = if activo == "active" && sub == "exited" { "parado" }
+            else { estado_servicio_normalizado(&activo) };
+        lista.push(serde_json::json!({
+            "nombre": nombre,
+            "nombre_visible": campos.get("Description").cloned().unwrap_or_default(),
+            "estado": estado,
+            "estado_original": estado_original,
+            "tipo_inicio": tipo_inicio_normalizado(
+                campos.get("UnitFileState").map(|s| s.as_str()).unwrap_or("")),
+            "pid": campos.get("MainPID").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+        }));
+    }
     serde_json::Value::Array(lista)
 }
 
@@ -630,6 +730,20 @@ async fn procesar_comando(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite
                     })).send().await;
             }
         }
+        Some("list_services") => {
+            // Task: lista de servicios del sistema operativo. Igual
+            // que list_processes: respuesta inmediata con task_id.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let t0 = std::time::Instant::now();
+                let servicios = listar_servicios_sistema();
+                println!("Task list_services {task_id}: respondiendo con {} servicios en {} ms.",
+                    servicios.as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis());
+                let _ = cliente.post(format!("{}/api/agente/task/respuesta", cfg.servidor))
+                    .json(&serde_json::json!({
+                        "token": cfg.token, "task_id": task_id, "resultado": servicios
+                    })).send().await;
+            }
+        }
         Some("monitoring_history") => {
             // Task: histórico de la última hora desde el SQLite local,
             // compactado a un punto por minuto: valor = media del
@@ -755,9 +869,11 @@ async fn enviar_metricas(cliente: &reqwest::Client, cfg: &Config, bd: &rusqlite:
         "servicios": datos_servicios
     });
     // Con aplicaciones monitorizadas, cada ciclo viaja la lista
-    // completa de procesos y el backend hace la correlación.
+    // completa de procesos y la de servicios del sistema; el backend
+    // hace la correlación y detecta discrepancias entre ambos.
     if *aplicaciones {
         cuerpo["procesos"] = listar_procesos(sistema, usuarios);
+        cuerpo["servicios_sistema"] = listar_servicios_sistema();
     }
     let envio = cliente.post(format!("{}/api/agente/polling", cfg.servidor))
         .json(&cuerpo).send().await;
