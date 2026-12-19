@@ -1380,6 +1380,31 @@ async fn procesar_comando(cfg: &Config,
                 }
             }
         }
+        Some("esquema_bd") => {
+            // Task: esquema completo (tablas/vistas, columnas y
+            // relaciones) de la base de datos del recurso guardado.
+            // Igual que listar_tablas_bd: carga local de la conexión
+            // (las credenciales no viajan en el task) y lectura en
+            // segundo plano.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                match bd::cargar_recurso(bd, comando) {
+                    Ok(conexion) => {
+                        let task_id = task_id.to_string();
+                        let salida = salida.clone();
+                        tokio::spawn(async move {
+                            let resultado = bd::esquema(conexion).await;
+                            let _ = salida.send(serde_json::json!({
+                                "tipo": "task_respuesta", "task_id": task_id,
+                                "resultado": resultado}));
+                        });
+                    }
+                    Err(e) => {
+                        let resultado = bd::respuesta_error_esquema(e);
+                        let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+                    }
+                }
+            }
+        }
         Some("consultar_tabla_bd") => {
             // Task: una página de filas de una tabla del recurso
             // guardado, de solo lectura. Igual que listar_tablas_bd:

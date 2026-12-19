@@ -1,6 +1,6 @@
 // Recursos de conexión a bases de datos (tasks probar_conexion_bd,
 // guardar_recurso_bd, listar_recursos_bd, borrar_recurso_bd,
-// listar_tablas_bd y consultar_tabla_bd).
+// listar_tablas_bd, consultar_tabla_bd y esquema_bd).
 //
 // Las credenciales viven SOLO en el SQLite local del agente (tabla
 // recursos_bd): el centro las manda una vez en el task de guardado y
@@ -23,6 +23,12 @@ const TIMEOUT_TOTAL: Duration = Duration::from_secs(8);
 const TIMEOUT_CONEXION: Duration = Duration::from_secs(5);
 /// Filas por página en consultar_tabla_bd (fijo, lo fija el agente).
 const POR_PAGINA: u64 = 100;
+/// Límites de esquema_bd: se pide una fila más que el límite en cada
+/// consulta de catálogo y, si se supera, se responde un error claro
+/// en vez de devolver un esquema truncado en silencio.
+const MAX_TABLAS_ESQUEMA: usize = 2_000;
+const MAX_COLUMNAS_ESQUEMA: usize = 50_000;
+const MAX_RELACIONES_ESQUEMA: usize = 20_000;
 
 /// Conexión tal como llega en el task. Todos los campos son
 /// opcionales en el JSON; la validación de qué hace falta para cada
@@ -474,13 +480,22 @@ pub fn borrar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Value {
     }
 }
 
-// ---------- Listar tablas y consultar una tabla (solo lectura) ----------
+// ---------- Listar tablas, consultar una tabla y esquema completo ----------
 //
-// Tasks listar_tablas_bd {recurso_id} y consultar_tabla_bd
+// Tasks listar_tablas_bd {recurso_id}, consultar_tabla_bd
 // {recurso_id, tabla, esquema, pagina, orden_columna,
-// orden_direccion}. La conexión se carga del recurso guardado en el
-// SQLite local (las credenciales nunca viajan en estos tasks ni en
-// las respuestas).
+// orden_direccion} y esquema_bd {recurso_id}. La conexión se carga
+// del recurso guardado en el SQLite local (las credenciales nunca
+// viajan en estos tasks ni en las respuestas).
+//
+// esquema_bd devuelve, en una sola respuesta, las mismas tablas y
+// vistas que listar_tablas_bd con todas sus columnas (tipo, nullable
+// y clave primaria) y las relaciones de clave foránea reales (una
+// fila por par de columnas en las compuestas), leídas de los
+// catálogos de cada motor. El esquema va como null en SQLite (no
+// tiene esquemas) y el nombre de la relación como null en SQLite
+// (sus claves foráneas no tienen nombre); en MySQL/MariaDB el
+// esquema es la base de datos, igual que en listar_tablas_bd.
 //
 // Seguridad: tabla y columna de orden se validan contra el catálogo
 // real de la base de datos (information_schema / sys / sqlite_master)
@@ -495,6 +510,116 @@ pub fn borrar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Value {
 struct TablaBd {
     nombre: String,
     esquema: String,
+    /// "tabla" o "vista" (para esquema_bd; listar_tablas_bd no lo
+    /// devuelve).
+    tipo: String,
+}
+
+/// "tabla"/"vista" a partir del tipo que da cada catálogo
+/// (BASE TABLE/VIEW, U/V, table/view).
+fn tipo_tabla(tipo_catalogo: &str) -> String {
+    // En SQL Server sys.objects.type es char(2): «U » / «V ».
+    match tipo_catalogo.trim() {
+        "VIEW" | "V" | "view" => "vista".to_string(),
+        _ => "tabla".to_string(),
+    }
+}
+
+struct ColumnaEsquema {
+    nombre: String,
+    tipo: String,
+    nullable: bool,
+    clave_primaria: bool,
+}
+
+struct TablaEsquema {
+    nombre: String,
+    esquema: Option<String>,
+    tipo: String,
+    columnas: Vec<ColumnaEsquema>,
+}
+
+struct RelacionBd {
+    nombre: Option<String>,
+    tabla_origen: String,
+    esquema_origen: Option<String>,
+    columna_origen: String,
+    tabla_destino: String,
+    esquema_destino: Option<String>,
+    columna_destino: String,
+}
+
+struct EsquemaBd {
+    tablas: Vec<TablaEsquema>,
+    relaciones: Vec<RelacionBd>,
+}
+
+fn esquema_opcional(esquema: &str) -> Option<String> {
+    if esquema.is_empty() { None } else { Some(esquema.to_string()) }
+}
+
+fn comprobar_limite(cantidad: usize, maximo: usize, que: &str) -> Result<(), String> {
+    if cantidad > maximo {
+        Err(format!(
+            "el esquema supera el límite de {maximo} {que}; \
+             no se devuelve un esquema truncado"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Monta el esquema a partir de las tablas del catálogo, las
+/// columnas de todas ellas (esquema, tabla, columna, en orden de
+/// catálogo) y las relaciones. Una columna o una relación cuyo
+/// origen no esté entre las tablas listadas es un error explícito
+/// (el esquema pudo cambiar entre consultas), nunca un descarte en
+/// silencio; el destino de una relación sí puede quedar fuera de la
+/// lista (p. ej. una clave foránea de MySQL a otra base de datos).
+fn montar_esquema(
+    tablas: Vec<TablaBd>,
+    columnas: Vec<(String, String, ColumnaEsquema)>,
+    relaciones: Vec<RelacionBd>,
+) -> Result<EsquemaBd, String> {
+    comprobar_limite(tablas.len(), MAX_TABLAS_ESQUEMA, "tablas/vistas")?;
+    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    comprobar_limite(relaciones.len(), MAX_RELACIONES_ESQUEMA, "relaciones")?;
+    let mut indice: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::with_capacity(tablas.len());
+    let mut montadas: Vec<TablaEsquema> = Vec::with_capacity(tablas.len());
+    for tabla in tablas {
+        let clave = (tabla.esquema.clone(), tabla.nombre.clone());
+        if indice.insert(clave, montadas.len()).is_some() {
+            return Err(format!(
+                "la tabla «{}» aparece dos veces en el catálogo; \
+                 el esquema pudo cambiar durante la lectura, reinténtalo",
+                tabla.nombre));
+        }
+        montadas.push(TablaEsquema {
+            nombre: tabla.nombre,
+            esquema: esquema_opcional(&tabla.esquema),
+            tipo: tabla.tipo,
+            columnas: Vec::new(),
+        });
+    }
+    for (esquema, tabla, columna) in columnas {
+        let Some(&i) = indice.get(&(esquema.clone(), tabla.clone())) else {
+            return Err(format!(
+                "la columna «{tabla}.{}» pertenece a una tabla no listada; \
+                 el esquema pudo cambiar durante la lectura, reinténtalo",
+                columna.nombre));
+        };
+        montadas[i].columnas.push(columna);
+    }
+    for relacion in &relaciones {
+        let esquema = relacion.esquema_origen.clone().unwrap_or_default();
+        if !indice.contains_key(&(esquema, relacion.tabla_origen.clone())) {
+            return Err(format!(
+                "una relación parte de la tabla no listada «{}»; \
+                 el esquema pudo cambiar durante la lectura, reinténtalo",
+                relacion.tabla_origen));
+        }
+    }
+    Ok(EsquemaBd { tablas: montadas, relaciones })
 }
 
 #[derive(Clone)]
@@ -603,6 +728,10 @@ pub fn cargar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Result<Cone
 
 pub fn respuesta_error_listar(error: String) -> Value {
     json!({ "ok": false, "tablas": [], "error": error })
+}
+
+pub fn respuesta_error_esquema(error: String) -> Value {
+    json!({ "ok": false, "tablas": [], "relaciones": [], "error": error })
 }
 
 fn respuesta_error_consultar_pagina(pagina: u64, error: String) -> Value {
@@ -819,19 +948,68 @@ fn json_o_texto(texto: String) -> Value {
 
 // ---------- PostgreSQL ----------
 
-fn catalogo_tablas_postgresql(cliente: &mut postgres::Client)
+/// Tablas y vistas del catálogo. `limite` (solo esquema_bd) acota
+/// las filas leídas; es una constante interna, nunca texto del task.
+fn catalogo_tablas_postgresql(cliente: &mut postgres::Client, limite: Option<usize>)
     -> Result<Vec<TablaBd>, String>
 {
+    let limite_sql = limite.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
     let filas = cliente.query(
-        "SELECT table_schema, table_name FROM information_schema.tables \
-         WHERE table_type IN ('BASE TABLE', 'VIEW') \
-           AND table_schema NOT IN ('pg_catalog', 'information_schema') \
-         ORDER BY table_schema, table_name",
+        &format!(
+            "SELECT table_schema, table_name, table_type \
+             FROM information_schema.tables \
+             WHERE table_type IN ('BASE TABLE', 'VIEW') \
+               AND table_schema NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY table_schema, table_name{limite_sql}"),
         &[],
     ).map_err(|e| error_postgres(&e))?;
     Ok(filas.iter().map(|f| TablaBd {
         esquema: f.get(0), nombre: f.get(1),
+        tipo: tipo_tabla(&f.get::<_, String>(2)),
     }).collect())
+}
+
+/// Tipo para mostrar a partir de information_schema.columns
+/// (compartido por consultar_tabla_bd y esquema_bd).
+fn formato_tipo_postgresql(
+    data_type: &str, udt_name: &str,
+    longitud: Option<i32>, precision: Option<i32>, escala: Option<i32>,
+) -> String {
+    match data_type {
+        "ARRAY" => {
+            // udt_name es el tipo del elemento con «_» delante y en
+            // su nombre interno (int4, varchar…): se traduce al
+            // nombre que se muestra en el resto de columnas.
+            let elemento = match udt_name.trim_start_matches('_') {
+                "int2" => "smallint",
+                "int4" => "integer",
+                "int8" => "bigint",
+                "float4" => "real",
+                "float8" => "double precision",
+                "bool" => "boolean",
+                "varchar" => "character varying",
+                "bpchar" => "character",
+                "timestamptz" => "timestamp with time zone",
+                "timestamp" => "timestamp without time zone",
+                "timetz" => "time with time zone",
+                "time" => "time without time zone",
+                otro => otro,
+            };
+            format!("{elemento}[]")
+        }
+        "USER-DEFINED" => udt_name.to_string(),
+        "character varying" | "character" | "bit" | "bit varying" => {
+            match longitud {
+                Some(n) => format!("{data_type}({n})"),
+                None => data_type.to_string(),
+            }
+        }
+        "numeric" => match precision {
+            Some(p) => format!("numeric({p},{})", escala.unwrap_or(0)),
+            None => data_type.to_string(),
+        },
+        _ => data_type.to_string(),
+    }
 }
 
 fn catalogo_columnas_postgresql(cliente: &mut postgres::Client, tabla: &TablaBd)
@@ -852,21 +1030,8 @@ fn catalogo_columnas_postgresql(cliente: &mut postgres::Client, tabla: &TablaBd)
         let longitud: Option<i32> = f.get(3);
         let precision: Option<i32> = f.get(4);
         let escala: Option<i32> = f.get(5);
-        let tipo = match data_type.as_str() {
-            "ARRAY" => format!("{}[]", udt_name.trim_start_matches('_')),
-            "USER-DEFINED" => udt_name.clone(),
-            "character varying" | "character" | "bit" | "bit varying" => {
-                match longitud {
-                    Some(n) => format!("{data_type}({n})"),
-                    None => data_type.clone(),
-                }
-            }
-            "numeric" => match precision {
-                Some(p) => format!("numeric({p},{})", escala.unwrap_or(0)),
-                None => data_type.clone(),
-            },
-            _ => data_type.clone(),
-        };
+        let tipo = formato_tipo_postgresql(
+            &data_type, &udt_name, longitud, precision, escala);
         ColumnaBd { nombre, tipo, tipo_base: data_type.to_lowercase() }
     }).collect())
 }
@@ -899,14 +1064,14 @@ fn valor_postgresql(fila: &postgres::Row, indice: usize, columna: &ColumnaBd) ->
 
 fn listar_tablas_postgresql(c: &ConexionBd) -> Result<Vec<TablaBd>, String> {
     let mut cliente = conectar_postgresql(c)?;
-    catalogo_tablas_postgresql(&mut cliente)
+    catalogo_tablas_postgresql(&mut cliente, None)
 }
 
 fn consultar_postgresql(c: &ConexionBd, consulta: &ConsultaTabla)
     -> Result<ResultadoConsulta, String>
 {
     let mut cliente = conectar_postgresql(c)?;
-    let tablas = catalogo_tablas_postgresql(&mut cliente)?;
+    let tablas = catalogo_tablas_postgresql(&mut cliente, None)?;
     let tabla = resolver_tabla("postgresql", &tablas, &consulta.esquema, &consulta.tabla)?;
     let columnas = catalogo_columnas_postgresql(&mut cliente, &tabla)?;
     if columnas.is_empty() {
@@ -925,6 +1090,95 @@ fn consultar_postgresql(c: &ConexionBd, consulta: &ConsultaTabla)
     Ok(ResultadoConsulta { columnas, filas, total: total.max(0) as u64 })
 }
 
+fn esquema_postgresql(c: &ConexionBd) -> Result<EsquemaBd, String> {
+    let mut cliente = conectar_postgresql(c)?;
+    let tablas = catalogo_tablas_postgresql(
+        &mut cliente, Some(MAX_TABLAS_ESQUEMA + 1))?;
+    comprobar_limite(tablas.len(), MAX_TABLAS_ESQUEMA, "tablas/vistas")?;
+    // Columnas de todas las tablas/vistas listadas, con nullable y
+    // clave primaria del catálogo. Una fila más que el límite para
+    // detectar el exceso sin truncar en silencio.
+    let filas = cliente.query(
+        &format!(
+            "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, \
+                    c.udt_name, c.character_maximum_length, \
+                    c.numeric_precision, c.numeric_scale, c.is_nullable, \
+                    EXISTS (SELECT 1 \
+                            FROM information_schema.table_constraints tc \
+                            JOIN information_schema.key_column_usage kcu \
+                              ON kcu.constraint_schema = tc.constraint_schema \
+                             AND kcu.constraint_name = tc.constraint_name \
+                             AND kcu.table_schema = tc.table_schema \
+                             AND kcu.table_name = tc.table_name \
+                            WHERE tc.constraint_type = 'PRIMARY KEY' \
+                              AND tc.table_schema = c.table_schema \
+                              AND tc.table_name = c.table_name \
+                              AND kcu.column_name = c.column_name) \
+             FROM information_schema.columns c \
+             JOIN information_schema.tables t \
+               ON t.table_schema = c.table_schema \
+              AND t.table_name = c.table_name \
+             WHERE t.table_type IN ('BASE TABLE', 'VIEW') \
+               AND t.table_schema NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY c.table_schema, c.table_name, c.ordinal_position \
+             LIMIT {}", MAX_COLUMNAS_ESQUEMA + 1),
+        &[],
+    ).map_err(|e| error_postgres(&e))?;
+    let columnas: Vec<(String, String, ColumnaEsquema)> = filas.iter().map(|f| {
+        let data_type: String = f.get(3);
+        let udt_name: String = f.get(4);
+        (f.get(0), f.get(1), ColumnaEsquema {
+            nombre: f.get(2),
+            tipo: formato_tipo_postgresql(
+                &data_type, &udt_name, f.get(5), f.get(6), f.get(7)),
+            nullable: f.get::<_, String>(8) == "YES",
+            clave_primaria: f.get(9),
+        })
+    }).collect();
+    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Claves foráneas desde pg_catalog: conkey/confkey emparejan
+    // cada columna de origen con la suya de destino también en las
+    // compuestas (information_schema no da ese emparejamiento sin
+    // rodeos). El origen se limita a las tablas listadas; el destino
+    // puede estar en otro esquema.
+    let filas = cliente.query(
+        &format!(
+            "SELECT con.conname, nso.nspname, ro.relname, ao.attname, \
+                    nsd.nspname, rd.relname, ad.attname \
+             FROM pg_constraint con \
+             JOIN pg_class ro ON ro.oid = con.conrelid \
+             JOIN pg_namespace nso ON nso.oid = ro.relnamespace \
+             JOIN pg_class rd ON rd.oid = con.confrelid \
+             JOIN pg_namespace nsd ON nsd.oid = rd.relnamespace \
+             JOIN information_schema.tables t \
+               ON t.table_schema = nso.nspname \
+              AND t.table_name = ro.relname \
+              AND t.table_type = 'BASE TABLE' \
+             JOIN LATERAL unnest(con.conkey, con.confkey) \
+                  WITH ORDINALITY AS k(num_o, num_d, ord) ON true \
+             JOIN pg_attribute ao \
+               ON ao.attrelid = ro.oid AND ao.attnum = k.num_o \
+             JOIN pg_attribute ad \
+               ON ad.attrelid = rd.oid AND ad.attnum = k.num_d \
+             WHERE con.contype = 'f' \
+               AND nso.nspname NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY nso.nspname, ro.relname, con.conname, k.ord \
+             LIMIT {}", MAX_RELACIONES_ESQUEMA + 1),
+        &[],
+    ).map_err(|e| error_postgres(&e))?;
+    let relaciones: Vec<RelacionBd> = filas.iter().map(|f| RelacionBd {
+        nombre: Some(f.get(0)),
+        esquema_origen: esquema_opcional(&f.get::<_, String>(1)),
+        tabla_origen: f.get(2),
+        columna_origen: f.get(3),
+        esquema_destino: esquema_opcional(&f.get::<_, String>(4)),
+        tabla_destino: f.get(5),
+        columna_destino: f.get(6),
+    }).collect();
+    comprobar_limite(relaciones.len(), MAX_RELACIONES_ESQUEMA, "relaciones")?;
+    montar_esquema(tablas, columnas, relaciones)
+}
+
 // ---------- MySQL / MariaDB ----------
 
 fn exigir_base_datos_mysql(c: &ConexionBd) -> Result<(), String> {
@@ -935,15 +1189,21 @@ fn exigir_base_datos_mysql(c: &ConexionBd) -> Result<(), String> {
     Ok(())
 }
 
-fn catalogo_tablas_mysql(conn: &mut mysql::Conn) -> Result<Vec<TablaBd>, String> {
+fn catalogo_tablas_mysql(conn: &mut mysql::Conn, limite: Option<usize>)
+    -> Result<Vec<TablaBd>, String>
+{
     use mysql::prelude::Queryable;
-    let filas: Vec<(String, String)> = conn.query(
-        "SELECT table_schema, table_name FROM information_schema.tables \
+    let limite_sql = limite.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+    let filas: Vec<(String, String, String)> = conn.query(format!(
+        "SELECT table_schema, table_name, table_type \
+         FROM information_schema.tables \
          WHERE table_schema = DATABASE() \
            AND table_type IN ('BASE TABLE', 'VIEW') \
-         ORDER BY table_name",
+         ORDER BY table_name{limite_sql}"),
     ).map_err(|e| format!("MySQL: {e}"))?;
-    Ok(filas.into_iter().map(|(esquema, nombre)| TablaBd { nombre, esquema }).collect())
+    Ok(filas.into_iter().map(|(esquema, nombre, tipo)| TablaBd {
+        nombre, esquema, tipo: tipo_tabla(&tipo),
+    }).collect())
 }
 
 fn catalogo_columnas_mysql(conn: &mut mysql::Conn, tabla: &TablaBd)
@@ -1035,7 +1295,7 @@ fn valor_mysql(valor: mysql::Value, columna: &ColumnaBd) -> Value {
 fn listar_tablas_mysql(c: &ConexionBd) -> Result<Vec<TablaBd>, String> {
     exigir_base_datos_mysql(c)?;
     let mut conn = conectar_mysql(c)?;
-    catalogo_tablas_mysql(&mut conn)
+    catalogo_tablas_mysql(&mut conn, None)
 }
 
 fn consultar_mysql(c: &ConexionBd, consulta: &ConsultaTabla)
@@ -1044,7 +1304,7 @@ fn consultar_mysql(c: &ConexionBd, consulta: &ConsultaTabla)
     use mysql::prelude::Queryable;
     exigir_base_datos_mysql(c)?;
     let mut conn = conectar_mysql(c)?;
-    let tablas = catalogo_tablas_mysql(&mut conn)?;
+    let tablas = catalogo_tablas_mysql(&mut conn, None)?;
     let tabla = resolver_tabla("mysql", &tablas, &consulta.esquema, &consulta.tabla)?;
     let columnas = catalogo_columnas_mysql(&mut conn, &tabla)?;
     if columnas.is_empty() {
@@ -1065,24 +1325,117 @@ fn consultar_mysql(c: &ConexionBd, consulta: &ConsultaTabla)
     Ok(ResultadoConsulta { columnas, filas, total: total.unwrap_or(0) })
 }
 
+fn esquema_mysql(c: &ConexionBd) -> Result<EsquemaBd, String> {
+    use mysql::prelude::Queryable;
+    exigir_base_datos_mysql(c)?;
+    let mut conn = conectar_mysql(c)?;
+    let tablas = catalogo_tablas_mysql(&mut conn, Some(MAX_TABLAS_ESQUEMA + 1))?;
+    comprobar_limite(tablas.len(), MAX_TABLAS_ESQUEMA, "tablas/vistas")?;
+    // Columnas de todas las tablas/vistas de la base de datos:
+    // column_type es el tipo completo (varchar(50), decimal(10,2)…),
+    // is_nullable el nulo y column_key = 'PRI' la clave primaria.
+    let filas: Vec<(String, String, String, String, String, String)> = conn.query(
+        format!(
+            "SELECT c.table_schema, c.table_name, c.column_name, \
+                    c.column_type, c.is_nullable, c.column_key \
+             FROM information_schema.columns c \
+             JOIN information_schema.tables t \
+               ON t.table_schema = c.table_schema \
+              AND t.table_name = c.table_name \
+             WHERE c.table_schema = DATABASE() \
+               AND t.table_type IN ('BASE TABLE', 'VIEW') \
+             ORDER BY c.table_name, c.ordinal_position \
+             LIMIT {}", MAX_COLUMNAS_ESQUEMA + 1),
+    ).map_err(|e| format!("MySQL: {e}"))?;
+    let columnas: Vec<(String, String, ColumnaEsquema)> = filas.into_iter()
+        .map(|(esquema, tabla, nombre, tipo, is_nullable, column_key)| {
+            (esquema, tabla, ColumnaEsquema {
+                nombre, tipo,
+                nullable: is_nullable == "YES",
+                clave_primaria: column_key == "PRI",
+            })
+        }).collect();
+    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Claves foráneas: key_column_usage da una fila por par de
+    // columnas (también en las compuestas, ordenadas por
+    // ordinal_position) y el destino puede estar en otra base de
+    // datos (referenced_table_schema).
+    let filas: Vec<(String, String, String, String, String, String, String)> =
+        conn.query(format!(
+            "SELECT constraint_name, table_schema, table_name, column_name, \
+                    referenced_table_schema, referenced_table_name, \
+                    referenced_column_name \
+             FROM information_schema.key_column_usage \
+             WHERE table_schema = DATABASE() \
+               AND referenced_table_name IS NOT NULL \
+               AND referenced_column_name IS NOT NULL \
+             ORDER BY table_name, constraint_name, ordinal_position \
+             LIMIT {}", MAX_RELACIONES_ESQUEMA + 1),
+        ).map_err(|e| format!("MySQL: {e}"))?;
+    let relaciones: Vec<RelacionBd> = filas.into_iter().map(
+        |(nombre, esquema_o, tabla_o, columna_o, esquema_d, tabla_d, columna_d)| {
+            RelacionBd {
+                nombre: Some(nombre),
+                esquema_origen: esquema_opcional(&esquema_o),
+                tabla_origen: tabla_o,
+                columna_origen: columna_o,
+                esquema_destino: esquema_opcional(&esquema_d),
+                tabla_destino: tabla_d,
+                columna_destino: columna_d,
+            }
+        }).collect();
+    comprobar_limite(relaciones.len(), MAX_RELACIONES_ESQUEMA, "relaciones")?;
+    montar_esquema(tablas, columnas, relaciones)
+}
+
 // ---------- SQL Server ----------
 
-async fn catalogo_tablas_sqlserver(cliente: &mut ClienteSqlServer)
-    -> Result<Vec<TablaBd>, String>
+async fn catalogo_tablas_sqlserver(
+    cliente: &mut ClienteSqlServer, limite: Option<usize>,
+) -> Result<Vec<TablaBd>, String>
 {
+    let limite_sql = limite.map(|n| format!("TOP ({n}) ")).unwrap_or_default();
     let filas = consultar_sqlserver(cliente,
-        "SELECT s.name, o.name FROM sys.objects o \
-         JOIN sys.schemas s ON s.schema_id = o.schema_id \
-         WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
-         ORDER BY s.name, o.name",
+        &format!(
+            "SELECT {limite_sql}s.name, o.name, o.type FROM sys.objects o \
+             JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
+             ORDER BY s.name, o.name"),
         &[],
     ).await?;
     Ok(filas.iter().filter_map(|f| {
         Some(TablaBd {
             esquema: f.get::<&str, _>(0)?.to_string(),
             nombre: f.get::<&str, _>(1)?.to_string(),
+            tipo: tipo_tabla(f.get::<&str, _>(2)?),
         })
     }).collect())
+}
+
+/// Tipo para mostrar en SQL Server (compartido por
+/// consultar_tabla_bd y esquema_bd): el alias declarado si lo hay;
+/// si no, el tipo del sistema con su longitud/precisión.
+fn formato_tipo_sqlserver(
+    tipo_declarado: &str, tipo_sistema: &str,
+    max_length: i16, precision: u8, escala: u8,
+) -> String {
+    if tipo_declarado != tipo_sistema {
+        return tipo_declarado.to_string();
+    }
+    match tipo_sistema {
+        "varchar" | "char" | "varbinary" | "binary" => {
+            if max_length < 0 { format!("{tipo_sistema}(max)") }
+            else { format!("{tipo_sistema}({max_length})") }
+        }
+        "nvarchar" | "nchar" => {
+            if max_length < 0 { format!("{tipo_sistema}(max)") }
+            else { format!("{tipo_sistema}({})", max_length / 2) }
+        }
+        "decimal" | "numeric" => format!("{tipo_sistema}({precision},{escala})"),
+        "datetime2" | "time" | "datetimeoffset" =>
+            format!("{tipo_sistema}({escala})"),
+        _ => tipo_sistema.to_string(),
+    }
 }
 
 async fn catalogo_columnas_sqlserver(cliente: &mut ClienteSqlServer, tabla: &TablaBd)
@@ -1109,24 +1462,8 @@ async fn catalogo_columnas_sqlserver(cliente: &mut ClienteSqlServer, tabla: &Tab
         let max_length: i16 = f.get(3).unwrap_or(0);
         let precision: u8 = f.get(4).unwrap_or(0);
         let escala: u8 = f.get(5).unwrap_or(0);
-        let tipo = if tipo_declarado != tipo_sistema {
-            tipo_declarado
-        } else {
-            match tipo_sistema.as_str() {
-                "varchar" | "char" | "varbinary" | "binary" => {
-                    if max_length < 0 { format!("{tipo_sistema}(max)") }
-                    else { format!("{tipo_sistema}({max_length})") }
-                }
-                "nvarchar" | "nchar" => {
-                    if max_length < 0 { format!("{tipo_sistema}(max)") }
-                    else { format!("{tipo_sistema}({})", max_length / 2) }
-                }
-                "decimal" | "numeric" => format!("{tipo_sistema}({precision},{escala})"),
-                "datetime2" | "time" | "datetimeoffset" =>
-                    format!("{tipo_sistema}({escala})"),
-                _ => tipo_sistema.clone(),
-            }
-        };
+        let tipo = formato_tipo_sqlserver(
+            &tipo_declarado, &tipo_sistema, max_length, precision, escala);
         Some(ColumnaBd { nombre, tipo, tipo_base: tipo_sistema.to_lowercase() })
     }).collect())
 }
@@ -1237,14 +1574,14 @@ fn valor_sqlserver(dato: &tiberius::ColumnData<'static>) -> Value {
 
 async fn listar_tablas_sqlserver(c: &ConexionBd) -> Result<Vec<TablaBd>, String> {
     let mut cliente = conectar_sqlserver(c).await?;
-    catalogo_tablas_sqlserver(&mut cliente).await
+    catalogo_tablas_sqlserver(&mut cliente, None).await
 }
 
 async fn consultar_sqlserver_tabla(c: &ConexionBd, consulta: &ConsultaTabla)
     -> Result<ResultadoConsulta, String>
 {
     let mut cliente = conectar_sqlserver(c).await?;
-    let tablas = catalogo_tablas_sqlserver(&mut cliente).await?;
+    let tablas = catalogo_tablas_sqlserver(&mut cliente, None).await?;
     let tabla = resolver_tabla("sqlserver", &tablas, &consulta.esquema, &consulta.tabla)?;
     let columnas = catalogo_columnas_sqlserver(&mut cliente, &tabla).await?;
     if columnas.is_empty() {
@@ -1267,21 +1604,129 @@ async fn consultar_sqlserver_tabla(c: &ConexionBd, consulta: &ConsultaTabla)
     Ok(ResultadoConsulta { columnas, filas, total })
 }
 
+/// Texto obligatorio de una fila de catálogo de SQL Server: si
+/// viniera nulo es un error explícito, no una fila descartada en
+/// silencio.
+fn texto_catalogo_sqlserver(fila: &tiberius::Row, indice: usize)
+    -> Result<String, String>
+{
+    fila.get::<&str, _>(indice).map(|s| s.to_string())
+        .ok_or_else(|| "SQL Server: el catálogo devolvió un nombre nulo".to_string())
+}
+
+async fn esquema_sqlserver(c: &ConexionBd) -> Result<EsquemaBd, String> {
+    let mut cliente = conectar_sqlserver(c).await?;
+    let tablas = catalogo_tablas_sqlserver(
+        &mut cliente, Some(MAX_TABLAS_ESQUEMA + 1)).await?;
+    comprobar_limite(tablas.len(), MAX_TABLAS_ESQUEMA, "tablas/vistas")?;
+    // Columnas de todas las tablas/vistas listadas: is_nullable de
+    // sys.columns y clave primaria del índice is_primary_key (sin
+    // las columnas incluidas de un índice no agrupado, que no
+    // forman parte de la clave).
+    let filas = consultar_sqlserver(&mut cliente,
+        &format!(
+            "SELECT TOP ({}) s.name, o.name, c.name, t.name, st.name, \
+                    c.max_length, c.precision, c.scale, c.is_nullable, \
+                    CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS BIT) \
+             FROM sys.columns c \
+             JOIN sys.objects o ON o.object_id = c.object_id \
+             JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             JOIN sys.types t ON t.user_type_id = c.user_type_id \
+             JOIN sys.types st ON st.user_type_id = c.system_type_id \
+             LEFT JOIN (SELECT ic.object_id, ic.column_id \
+                        FROM sys.indexes i \
+                        JOIN sys.index_columns ic \
+                          ON ic.object_id = i.object_id \
+                         AND ic.index_id = i.index_id \
+                        WHERE i.is_primary_key = 1 \
+                          AND ic.is_included_column = 0) pk \
+               ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
+             WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
+             ORDER BY s.name, o.name, c.column_id",
+            MAX_COLUMNAS_ESQUEMA + 1),
+        &[],
+    ).await?;
+    let mut columnas: Vec<(String, String, ColumnaEsquema)> =
+        Vec::with_capacity(filas.len());
+    for f in &filas {
+        columnas.push((
+            texto_catalogo_sqlserver(f, 0)?,
+            texto_catalogo_sqlserver(f, 1)?,
+            ColumnaEsquema {
+                nombre: texto_catalogo_sqlserver(f, 2)?,
+                tipo: formato_tipo_sqlserver(
+                    &texto_catalogo_sqlserver(f, 3)?,
+                    &texto_catalogo_sqlserver(f, 4)?,
+                    f.get(5).unwrap_or(0),
+                    f.get(6).unwrap_or(0),
+                    f.get(7).unwrap_or(0)),
+                nullable: f.get::<bool, _>(8).unwrap_or(true),
+                clave_primaria: f.get::<bool, _>(9).unwrap_or(false),
+            },
+        ));
+    }
+    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Claves foráneas: sys.foreign_key_columns da una fila por par
+    // de columnas, en orden de la restricción (constraint_column_id).
+    let filas = consultar_sqlserver(&mut cliente,
+        &format!(
+            "SELECT TOP ({}) fk.name, so.name, po.name, pc.name, \
+                    sd.name, rd.name, rc.name \
+             FROM sys.foreign_keys fk \
+             JOIN sys.foreign_key_columns fkc \
+               ON fkc.constraint_object_id = fk.object_id \
+             JOIN sys.objects po ON po.object_id = fk.parent_object_id \
+             JOIN sys.schemas so ON so.schema_id = po.schema_id \
+             JOIN sys.columns pc \
+               ON pc.object_id = po.object_id \
+              AND pc.column_id = fkc.parent_column_id \
+             JOIN sys.objects rd ON rd.object_id = fk.referenced_object_id \
+             JOIN sys.schemas sd ON sd.schema_id = rd.schema_id \
+             JOIN sys.columns rc \
+               ON rc.object_id = rd.object_id \
+              AND rc.column_id = fkc.referenced_column_id \
+             WHERE po.type = 'U' AND po.is_ms_shipped = 0 \
+             ORDER BY so.name, po.name, fk.name, fkc.constraint_column_id",
+            MAX_RELACIONES_ESQUEMA + 1),
+        &[],
+    ).await?;
+    let mut relaciones: Vec<RelacionBd> = Vec::with_capacity(filas.len());
+    for f in &filas {
+        relaciones.push(RelacionBd {
+            nombre: Some(texto_catalogo_sqlserver(f, 0)?),
+            esquema_origen: esquema_opcional(&texto_catalogo_sqlserver(f, 1)?),
+            tabla_origen: texto_catalogo_sqlserver(f, 2)?,
+            columna_origen: texto_catalogo_sqlserver(f, 3)?,
+            esquema_destino: esquema_opcional(&texto_catalogo_sqlserver(f, 4)?),
+            tabla_destino: texto_catalogo_sqlserver(f, 5)?,
+            columna_destino: texto_catalogo_sqlserver(f, 6)?,
+        });
+    }
+    comprobar_limite(relaciones.len(), MAX_RELACIONES_ESQUEMA, "relaciones")?;
+    montar_esquema(tablas, columnas, relaciones)
+}
+
 // ---------- SQLite ----------
 
-fn catalogo_tablas_sqlite(bd: &rusqlite::Connection) -> Result<Vec<TablaBd>, String> {
-    let mut stmt = bd.prepare(
-        "SELECT name FROM sqlite_master \
+fn catalogo_tablas_sqlite(bd: &rusqlite::Connection, limite: Option<usize>)
+    -> Result<Vec<TablaBd>, String>
+{
+    let limite_sql = limite.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+    let mut stmt = bd.prepare(&format!(
+        "SELECT type, name FROM sqlite_master \
          WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-         ORDER BY name",
+         ORDER BY name{limite_sql}"),
     ).map_err(|e| format!("SQLite: {e}"))?;
-    let filas = stmt.query_map([], |f| f.get::<_, String>(0))
-        .map_err(|e| format!("SQLite: {e}"))?;
+    let filas = stmt.query_map([], |f| {
+        Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?))
+    }).map_err(|e| format!("SQLite: {e}"))?;
     let mut tablas = Vec::new();
     for fila in filas {
+        let (tipo, nombre) = fila.map_err(|e| format!("SQLite: {e}"))?;
         tablas.push(TablaBd {
-            nombre: fila.map_err(|e| format!("SQLite: {e}"))?,
+            nombre,
             esquema: String::new(),
+            tipo: tipo_tabla(&tipo),
         });
     }
     Ok(tablas)
@@ -1331,14 +1776,14 @@ fn valor_sqlite(valor: rusqlite::types::ValueRef<'_>, columna: &ColumnaBd) -> Va
 
 fn listar_tablas_sqlite(c: &ConexionBd) -> Result<Vec<TablaBd>, String> {
     let bd = abrir_sqlite(c)?;
-    catalogo_tablas_sqlite(&bd)
+    catalogo_tablas_sqlite(&bd, None)
 }
 
 fn consultar_sqlite(c: &ConexionBd, consulta: &ConsultaTabla)
     -> Result<ResultadoConsulta, String>
 {
     let bd = abrir_sqlite(c)?;
-    let tablas = catalogo_tablas_sqlite(&bd)?;
+    let tablas = catalogo_tablas_sqlite(&bd, None)?;
     let tabla = resolver_tabla("sqlite", &tablas, &consulta.esquema, &consulta.tabla)?;
     let columnas = catalogo_columnas_sqlite(&bd, &tabla)?;
     if columnas.is_empty() {
@@ -1363,7 +1808,129 @@ fn consultar_sqlite(c: &ConexionBd, consulta: &ConsultaTabla)
     Ok(ResultadoConsulta { columnas, filas, total: total.max(0) as u64 })
 }
 
-// ---------- Tasks listar_tablas_bd y consultar_tabla_bd ----------
+fn esquema_sqlite(c: &ConexionBd) -> Result<EsquemaBd, String> {
+    let bd = abrir_sqlite(c)?;
+    let tablas = catalogo_tablas_sqlite(&bd, Some(MAX_TABLAS_ESQUEMA + 1))?;
+    comprobar_limite(tablas.len(), MAX_TABLAS_ESQUEMA, "tablas/vistas")?;
+    // Columnas de todas las tablas/vistas con las funciones pragma
+    // del catálogo. hidden = 1 son las columnas ocultas de tablas
+    // virtuales, que tampoco se consultan en consultar_tabla_bd;
+    // las generadas (2/3) sí van.
+    struct FilaColumna {
+        tabla: String,
+        nombre: String,
+        tipo: String,
+        notnull: bool,
+        /// Posición en la clave primaria (1..n), 0 si no forma parte.
+        pk: i64,
+    }
+    let mut stmt = bd.prepare(&format!(
+        "SELECT m.name, p.name, p.type, p.\"notnull\", p.pk \
+         FROM sqlite_master m \
+         JOIN pragma_table_xinfo(m.name) p \
+         WHERE m.type IN ('table', 'view') \
+           AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+           AND p.hidden <> 1 \
+         ORDER BY m.name, p.cid \
+         LIMIT {}", MAX_COLUMNAS_ESQUEMA + 1),
+    ).map_err(|e| format!("SQLite: {e}"))?;
+    let filas = stmt.query_map([], |f| {
+        Ok(FilaColumna {
+            tabla: f.get(0)?,
+            nombre: f.get(1)?,
+            tipo: f.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            notnull: f.get::<_, i64>(3)? != 0,
+            pk: f.get(4)?,
+        })
+    }).map_err(|e| format!("SQLite: {e}"))?;
+    let mut filas_columna: Vec<FilaColumna> = Vec::new();
+    for fila in filas {
+        filas_columna.push(fila.map_err(|e| format!("SQLite: {e}"))?);
+    }
+    comprobar_limite(filas_columna.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Clave primaria de cada tabla en orden, para resolver las
+    // claves foráneas que no nombran la columna destino, y tablas
+    // cuya única columna de clave es INTEGER (alias del rowid: no
+    // puede ser nula aunque pragma diga notnull = 0; en el resto de
+    // claves de tablas rowid SQLite sí admite nulos y se respeta lo
+    // que dice el catálogo).
+    let mut pk_por_tabla: std::collections::HashMap<String, Vec<(i64, String)>> =
+        std::collections::HashMap::new();
+    for fila in &filas_columna {
+        if fila.pk > 0 {
+            pk_por_tabla.entry(fila.tabla.clone()).or_default()
+                .push((fila.pk, fila.nombre.clone()));
+        }
+    }
+    for pk in pk_por_tabla.values_mut() {
+        pk.sort();
+    }
+    let alias_rowid: std::collections::HashSet<String> = filas_columna.iter()
+        .filter(|f| f.pk == 1
+            && f.tipo.trim().eq_ignore_ascii_case("INTEGER")
+            && pk_por_tabla.get(&f.tabla).map(|pk| pk.len()) == Some(1))
+        .map(|f| f.tabla.clone()).collect();
+    let columnas: Vec<(String, String, ColumnaEsquema)> = filas_columna
+        .into_iter().map(|f| {
+            let nullable = !f.notnull
+                && !(f.pk > 0 && alias_rowid.contains(&f.tabla));
+            (String::new(), f.tabla, ColumnaEsquema {
+                nombre: f.nombre,
+                tipo: f.tipo,
+                nullable,
+                clave_primaria: f.pk > 0,
+            })
+        }).collect();
+    // Claves foráneas sin nombre ni esquema (null en el contrato),
+    // una fila por par de columnas. Si la referencia no nombra la
+    // columna destino, es la clave primaria de la tabla destino en
+    // la posición seq; si esa tabla no tiene clave primaria (o ni
+    // existe, que SQLite permite declarar), el destino es el rowid.
+    let mut stmt = bd.prepare(&format!(
+        "SELECT m.name, f.seq, f.\"table\", f.\"from\", f.\"to\" \
+         FROM sqlite_master m \
+         JOIN pragma_foreign_key_list(m.name) f \
+         WHERE m.type = 'table' \
+           AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+         ORDER BY m.name, f.id, f.seq \
+         LIMIT {}", MAX_RELACIONES_ESQUEMA + 1),
+    ).map_err(|e| format!("SQLite: {e}"))?;
+    let filas = stmt.query_map([], |f| {
+        Ok((
+            f.get::<_, String>(0)?,
+            f.get::<_, i64>(1)?,
+            f.get::<_, String>(2)?,
+            f.get::<_, String>(3)?,
+            f.get::<_, Option<String>>(4)?,
+        ))
+    }).map_err(|e| format!("SQLite: {e}"))?;
+    let mut relaciones: Vec<RelacionBd> = Vec::new();
+    for fila in filas {
+        let (tabla_o, seq, tabla_d, columna_o, columna_d) =
+            fila.map_err(|e| format!("SQLite: {e}"))?;
+        let columna_destino = match columna_d {
+            Some(nombre) => nombre,
+            None => pk_por_tabla.get(&tabla_d)
+                .and_then(|pk| usize::try_from(seq).ok()
+                    .and_then(|i| pk.get(i)))
+                .map(|(_, nombre)| nombre.clone())
+                .unwrap_or_else(|| "rowid".to_string()),
+        };
+        relaciones.push(RelacionBd {
+            nombre: None,
+            esquema_origen: None,
+            tabla_origen: tabla_o,
+            columna_origen: columna_o,
+            esquema_destino: None,
+            tabla_destino: tabla_d,
+            columna_destino,
+        });
+    }
+    comprobar_limite(relaciones.len(), MAX_RELACIONES_ESQUEMA, "relaciones")?;
+    montar_esquema(tablas, columnas, relaciones)
+}
+
+// ---------- Tasks listar_tablas_bd, consultar_tabla_bd y esquema_bd ----------
 
 async fn ejecutar_listar_tablas(conexion: ConexionBd) -> Result<Vec<TablaBd>, String> {
     match conexion.tipo.as_str() {
@@ -1380,6 +1947,20 @@ async fn ejecutar_listar_tablas(conexion: ConexionBd) -> Result<Vec<TablaBd>, St
                 Err(e) => Err(format!("error interno listando las tablas: {e}")),
             }
         }
+    }
+}
+
+async fn ejecutar_esquema(conexion: ConexionBd) -> Result<EsquemaBd, String> {
+    match conexion.tipo.as_str() {
+        "sqlserver" => esquema_sqlserver(&conexion).await,
+        _ => match tokio::task::spawn_blocking(move || match conexion.tipo.as_str() {
+            "postgresql" => esquema_postgresql(&conexion),
+            "mysql" => esquema_mysql(&conexion),
+            _ => esquema_sqlite(&conexion),
+        }).await {
+            Ok(r) => r,
+            Err(e) => Err(format!("error interno leyendo el esquema: {e}")),
+        },
     }
 }
 
@@ -1455,6 +2036,54 @@ pub async fn consultar_tabla(conexion: ConexionBd, consulta: ConsultaTabla) -> V
             eprintln!("Task consultar_tabla_bd ({tipo}): tiempo agotado.");
             respuesta_error_consultar_pagina(pagina, limpiar_error(
                 "tiempo de espera agotado consultando la tabla (8 s)".into(),
+                &contrasena))
+        }
+    }
+}
+
+/// Task esquema_bd: esquema completo de la base de datos del
+/// recurso guardado (tablas/vistas con sus columnas y las
+/// relaciones de clave foránea), de solo lectura y con los mismos
+/// timeouts que el resto de tasks de base de datos.
+pub async fn esquema(conexion: ConexionBd) -> Value {
+    let contrasena = conexion.contrasena.clone();
+    let tipo = conexion.tipo.clone();
+    match tokio::time::timeout(TIMEOUT_TOTAL, ejecutar_esquema(conexion)).await {
+        Ok(Ok(esquema)) => {
+            println!("Task esquema_bd ({tipo}): {} tablas/vistas, {} relaciones.",
+                     esquema.tablas.len(), esquema.relaciones.len());
+            json!({
+                "ok": true,
+                "tablas": esquema.tablas.iter().map(|t| json!({
+                    "nombre": t.nombre,
+                    "esquema": t.esquema,
+                    "tipo": t.tipo,
+                    "columnas": t.columnas.iter().map(|c| json!({
+                        "nombre": c.nombre,
+                        "tipo": c.tipo,
+                        "nullable": c.nullable,
+                        "clave_primaria": c.clave_primaria,
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "relaciones": esquema.relaciones.iter().map(|r| json!({
+                    "nombre": r.nombre,
+                    "tabla_origen": r.tabla_origen,
+                    "esquema_origen": r.esquema_origen,
+                    "columna_origen": r.columna_origen,
+                    "tabla_destino": r.tabla_destino,
+                    "esquema_destino": r.esquema_destino,
+                    "columna_destino": r.columna_destino,
+                })).collect::<Vec<_>>(),
+            })
+        }
+        Ok(Err(e)) => {
+            eprintln!("Task esquema_bd ({tipo}): falló la lectura del esquema.");
+            respuesta_error_esquema(limpiar_error(e, &contrasena))
+        }
+        Err(_) => {
+            eprintln!("Task esquema_bd ({tipo}): tiempo agotado.");
+            respuesta_error_esquema(limpiar_error(
+                "tiempo de espera agotado leyendo el esquema (8 s)".into(),
                 &contrasena))
         }
     }
@@ -1830,9 +2459,9 @@ mod tests {
     #[test]
     fn resolver_tabla_esquemas() {
         let tablas = vec![
-            TablaBd { nombre: "pedidos".into(), esquema: "public".into() },
-            TablaBd { nombre: "pedidos".into(), esquema: "archivo".into() },
-            TablaBd { nombre: "clientes".into(), esquema: "public".into() },
+            TablaBd { nombre: "pedidos".into(), esquema: "public".into(), tipo: "tabla".into() },
+            TablaBd { nombre: "pedidos".into(), esquema: "archivo".into(), tipo: "tabla".into() },
+            TablaBd { nombre: "clientes".into(), esquema: "public".into(), tipo: "tabla".into() },
         ];
         // Único sin esquema, y con esquema exacto.
         assert_eq!(resolver_tabla("postgresql", &tablas, "", "clientes")
@@ -1880,17 +2509,233 @@ mod tests {
             json!("2026-12-19"));
     }
 
-    // Listado y consulta contra servidores reales, solo a mano con
-    // --ignored y FARANT_TEST_<MOTOR>_CONTRASENA + _BASE_DATOS (y
-    // _HOST/_PUERTO/_USUARIO si no son los de por defecto). Consulta
-    // la tabla de _TABLA/_ESQUEMA si se indican; si no, la primera
-    // del listado.
+    #[tokio::test]
+    async fn esquema_sqlite_completo() {
+        let ruta = std::env::temp_dir().join(format!(
+            "farant-test-esquema-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_file(&ruta);
+        {
+            let bd = rusqlite::Connection::open(&ruta).unwrap();
+            bd.execute_batch(
+                "CREATE TABLE padre (
+                    a INTEGER, b TEXT NOT NULL, importe REAL,
+                    PRIMARY KEY (b, a));
+                 CREATE TABLE hijo (
+                    id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
+                    padre_b TEXT, padre_a INTEGER,
+                    FOREIGN KEY (padre_b, padre_a) REFERENCES padre);
+                 CREATE TABLE simple (
+                    id INTEGER PRIMARY KEY, codigo TEXT UNIQUE);
+                 CREATE TABLE enlace (
+                    id INTEGER PRIMARY KEY,
+                    simple_id INTEGER REFERENCES simple(id),
+                    padre_a INTEGER, padre_b TEXT,
+                    FOREIGN KEY (padre_a, padre_b) REFERENCES padre(a, b));
+                 CREATE TABLE sinpk (valor TEXT);
+                 CREATE TABLE huerfana (
+                    id INTEGER PRIMARY KEY,
+                    ref_id INTEGER REFERENCES sinpk,
+                    ext_id INTEGER REFERENCES no_existe(id));
+                 CREATE VIEW v_hijo AS SELECT id, nombre FROM hijo;",
+            ).unwrap();
+        }
+        let local = bd_memoria();
+        let id = "123e4567-e89b-12d3-a456-426614174003";
+        let r = guardar_recurso(&local, &json!({
+            "recurso_id": id,
+            "conexion": { "tipo": "sqlite", "nombre": "Esquema",
+                          "ruta": ruta.to_string_lossy() }
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+        let conexion = cargar_recurso(&local, &json!({ "recurso_id": id })).unwrap();
+        let r = esquema(conexion).await;
+        assert_eq!(r["ok"], true, "{r}");
+        // Todas las tablas y la vista, sin esquema (null en SQLite).
+        let nombres: Vec<&str> = r["tablas"].as_array().unwrap().iter()
+            .map(|t| t["nombre"].as_str().unwrap()).collect();
+        assert_eq!(nombres, ["enlace", "hijo", "huerfana", "padre",
+                             "simple", "sinpk", "v_hijo"]);
+        for tabla in r["tablas"].as_array().unwrap() {
+            assert_eq!(tabla["esquema"], Value::Null, "{tabla}");
+            assert_eq!(tabla["tipo"],
+                       if tabla["nombre"] == "v_hijo" { "vista" } else { "tabla" });
+        }
+        let tabla = |nombre: &str| r["tablas"].as_array().unwrap().iter()
+            .find(|t| t["nombre"] == nombre).unwrap().clone();
+        // Clave primaria compuesta: ambas columnas marcadas; «a» es
+        // nullable según el catálogo (SQLite lo admite en claves
+        // compuestas de tablas rowid) y «b» no.
+        assert_eq!(tabla("padre")["columnas"], json!([
+            { "nombre": "a", "tipo": "INTEGER", "nullable": true,
+              "clave_primaria": true },
+            { "nombre": "b", "tipo": "TEXT", "nullable": false,
+              "clave_primaria": true },
+            { "nombre": "importe", "tipo": "REAL", "nullable": true,
+              "clave_primaria": false },
+        ]));
+        // INTEGER PRIMARY KEY es alias del rowid: no nullable aunque
+        // pragma diga notnull = 0.
+        assert_eq!(tabla("hijo")["columnas"][0], json!(
+            { "nombre": "id", "tipo": "INTEGER", "nullable": false,
+              "clave_primaria": true }));
+        assert_eq!(tabla("hijo")["columnas"][1], json!(
+            { "nombre": "nombre", "tipo": "TEXT", "nullable": false,
+              "clave_primaria": false }));
+        // La vista trae sus columnas, sin clave primaria.
+        assert_eq!(tabla("v_hijo")["columnas"], json!([
+            { "nombre": "id", "tipo": "INTEGER", "nullable": true,
+              "clave_primaria": false },
+            { "nombre": "nombre", "tipo": "TEXT", "nullable": true,
+              "clave_primaria": false },
+        ]));
+        // Relaciones: una fila por par, sin nombre ni esquemas; la
+        // compuesta implícita se resuelve contra la clave primaria
+        // destino en su orden (b, a), la explícita tal cual, la que
+        // apunta a una tabla sin clave primaria va al rowid y la que
+        // apunta a una tabla inexistente se conserva.
+        let mut relaciones: Vec<Value> =
+            r["relaciones"].as_array().unwrap().clone();
+        relaciones.sort_by_key(|rel| rel.to_string());
+        let mut esperadas = vec![
+            json!({ "nombre": null, "tabla_origen": "hijo",
+                    "esquema_origen": null, "columna_origen": "padre_b",
+                    "tabla_destino": "padre", "esquema_destino": null,
+                    "columna_destino": "b" }),
+            json!({ "nombre": null, "tabla_origen": "hijo",
+                    "esquema_origen": null, "columna_origen": "padre_a",
+                    "tabla_destino": "padre", "esquema_destino": null,
+                    "columna_destino": "a" }),
+            json!({ "nombre": null, "tabla_origen": "enlace",
+                    "esquema_origen": null, "columna_origen": "simple_id",
+                    "tabla_destino": "simple", "esquema_destino": null,
+                    "columna_destino": "id" }),
+            json!({ "nombre": null, "tabla_origen": "enlace",
+                    "esquema_origen": null, "columna_origen": "padre_a",
+                    "tabla_destino": "padre", "esquema_destino": null,
+                    "columna_destino": "a" }),
+            json!({ "nombre": null, "tabla_origen": "enlace",
+                    "esquema_origen": null, "columna_origen": "padre_b",
+                    "tabla_destino": "padre", "esquema_destino": null,
+                    "columna_destino": "b" }),
+            json!({ "nombre": null, "tabla_origen": "huerfana",
+                    "esquema_origen": null, "columna_origen": "ref_id",
+                    "tabla_destino": "sinpk", "esquema_destino": null,
+                    "columna_destino": "rowid" }),
+            json!({ "nombre": null, "tabla_origen": "huerfana",
+                    "esquema_origen": null, "columna_origen": "ext_id",
+                    "tabla_destino": "no_existe", "esquema_destino": null,
+                    "columna_destino": "id" }),
+        ];
+        esperadas.sort_by_key(|rel| rel.to_string());
+        assert_eq!(relaciones, esperadas);
+        // Recurso inexistente: la respuesta de error lleva las dos
+        // listas vacías.
+        let e = match cargar_recurso(&local, &json!({
+            "recurso_id": "123e4567-e89b-12d3-a456-426614174099"
+        })) {
+            Ok(_) => panic!("un recurso inexistente debe dar error"),
+            Err(e) => e,
+        };
+        let r = respuesta_error_esquema(e);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["tablas"], json!([]));
+        assert_eq!(r["relaciones"], json!([]));
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn montar_esquema_limites_y_origen_desconocido() {
+        let tabla = |nombre: String| TablaBd {
+            nombre, esquema: "public".into(), tipo: "tabla".into(),
+        };
+        let columna = |nombre: String| ColumnaEsquema {
+            nombre, tipo: "integer".into(),
+            nullable: true, clave_primaria: false,
+        };
+        let relacion = |origen: &str, destino: &str| RelacionBd {
+            nombre: Some("fk".into()),
+            tabla_origen: origen.into(),
+            esquema_origen: Some("public".into()),
+            columna_origen: "id".into(),
+            tabla_destino: destino.into(),
+            esquema_destino: Some("public".into()),
+            columna_destino: "id".into(),
+        };
+        // Superar cualquier límite es un error claro, no un truncado.
+        let muchas_tablas: Vec<TablaBd> = (0..=MAX_TABLAS_ESQUEMA)
+            .map(|i| tabla(format!("t{i}"))).collect();
+        let e = montar_esquema(muchas_tablas, Vec::new(), Vec::new())
+            .err().unwrap();
+        assert!(e.contains("límite") && e.contains("truncado"), "{e}");
+        let muchas_columnas: Vec<(String, String, ColumnaEsquema)> =
+            (0..=MAX_COLUMNAS_ESQUEMA)
+                .map(|i| ("public".into(), "t".into(), columna(format!("c{i}"))))
+                .collect();
+        let e = montar_esquema(vec![tabla("t".into())], muchas_columnas, Vec::new())
+            .err().unwrap();
+        assert!(e.contains("límite") && e.contains("truncado"), "{e}");
+        let muchas_relaciones: Vec<RelacionBd> = (0..=MAX_RELACIONES_ESQUEMA)
+            .map(|_| relacion("t", "t")).collect();
+        let e = montar_esquema(vec![tabla("t".into())], Vec::new(),
+                               muchas_relaciones).err().unwrap();
+        assert!(e.contains("límite") && e.contains("truncado"), "{e}");
+        // Columna o relación con origen no listado: error explícito.
+        let e = montar_esquema(
+            vec![tabla("t".into())],
+            vec![("public".into(), "otra".into(), columna("id".into()))],
+            Vec::new()).err().unwrap();
+        assert!(e.contains("no listada"), "{e}");
+        let e = montar_esquema(vec![tabla("t".into())], Vec::new(),
+                               vec![relacion("otra", "t")]).err().unwrap();
+        assert!(e.contains("no listada"), "{e}");
+        // El destino sí puede quedar fuera de la lista.
+        let esquema = montar_esquema(vec![tabla("t".into())], Vec::new(),
+                                     vec![relacion("t", "fuera")]).unwrap();
+        assert_eq!(esquema.relaciones.len(), 1);
+        assert_eq!(esquema.tablas[0].esquema.as_deref(), Some("public"));
+    }
+
+    #[test]
+    fn formato_tipos_esquema() {
+        assert_eq!(formato_tipo_postgresql(
+            "character varying", "varchar", Some(2), None, None),
+            "character varying(2)");
+        assert_eq!(formato_tipo_postgresql(
+            "numeric", "numeric", None, Some(10), Some(2)), "numeric(10,2)");
+        assert_eq!(formato_tipo_postgresql(
+            "ARRAY", "_int4", None, None, None), "integer[]");
+        assert_eq!(formato_tipo_postgresql(
+            "ARRAY", "_text", None, None, None), "text[]");
+        assert_eq!(formato_tipo_sqlserver("nvarchar", "nvarchar", 100, 0, 0),
+                   "nvarchar(50)");
+        assert_eq!(formato_tipo_sqlserver("varchar", "varchar", -1, 0, 0),
+                   "varchar(max)");
+        assert_eq!(formato_tipo_sqlserver("decimal", "decimal", 9, 10, 2),
+                   "decimal(10,2)");
+        assert_eq!(formato_tipo_sqlserver("mi_alias", "int", 4, 10, 0),
+                   "mi_alias");
+        assert_eq!(tipo_tabla("VIEW"), "vista");
+        assert_eq!(tipo_tabla("V "), "vista");
+        assert_eq!(tipo_tabla("BASE TABLE"), "tabla");
+        assert_eq!(tipo_tabla("table"), "tabla");
+    }
+
+    // Listado, consulta y esquema contra servidores reales, solo a
+    // mano con --ignored y FARANT_TEST_<MOTOR>_CONTRASENA +
+    // _BASE_DATOS (y _HOST/_PUERTO/_USUARIO si no son los de por
+    // defecto). Consulta la tabla de _TABLA/_ESQUEMA si se indican;
+    // si no, la primera del listado.
     async fn listar_tablas_real(prefijo: &str, tipo: &str) {
         let Some(mut conexion_json) = conexion_desde_entorno(prefijo, tipo)
             else { return };
         let Ok(base_datos) = std::env::var(format!("{prefijo}_BASE_DATOS"))
             else { return };
         conexion_json["base_datos"] = json!(base_datos);
+        let contrasena = conexion_json["contrasena"].as_str()
+            .unwrap_or_default().to_string();
         let local = bd_memoria();
         let id = "123e4567-e89b-12d3-a456-426614174002";
         let r = guardar_recurso(&local, &json!({
@@ -1920,6 +2765,42 @@ mod tests {
         assert_eq!(r["filas"].as_array().unwrap().len() as u64, total.min(100));
         println!("consulta ({tipo}) {esquema}.{tabla}: columnas={} total={total} \
                   primera_fila={}", r["columnas"], r["filas"][0]);
+        // Esquema completo: las mismas tablas/vistas que el listado,
+        // cada una con sus columnas, y las relaciones; sin que la
+        // contraseña aparezca en la respuesta.
+        let conexion = cargar_recurso(&local, &json!({ "recurso_id": id })).unwrap();
+        // super:: porque «esquema» local es el esquema de la tabla.
+        let r = super::esquema(conexion).await;
+        assert_eq!(r["ok"], true, "respuesta: {r}");
+        if !contrasena.is_empty() {
+            assert!(!r.to_string().contains(&contrasena),
+                    "la contraseña no debe salir en esquema_bd");
+        }
+        let tablas_esquema = r["tablas"].as_array().unwrap();
+        assert_eq!(tablas_esquema.len(), tablas.len(),
+                   "esquema_bd debe listar lo mismo que listar_tablas_bd: {r}");
+        for (listada, en_esquema) in tablas.iter().zip(tablas_esquema) {
+            assert_eq!(en_esquema["nombre"], listada["nombre"]);
+            assert_eq!(en_esquema["esquema"], listada["esquema"]);
+            assert!(matches!(en_esquema["tipo"].as_str(),
+                             Some("tabla") | Some("vista")), "{en_esquema}");
+            for columna in en_esquema["columnas"].as_array().unwrap() {
+                assert!(columna["nombre"].is_string(), "{columna}");
+                assert!(columna["tipo"].is_string(), "{columna}");
+                assert!(columna["nullable"].is_boolean(), "{columna}");
+                assert!(columna["clave_primaria"].is_boolean(), "{columna}");
+            }
+        }
+        for relacion in r["relaciones"].as_array().unwrap() {
+            for campo in ["tabla_origen", "columna_origen",
+                          "tabla_destino", "columna_destino"] {
+                assert!(relacion[campo].is_string(), "{relacion}");
+            }
+        }
+        println!("esquema ({tipo}): {} tablas/vistas, {} relaciones: {}",
+                 tablas_esquema.len(),
+                 r["relaciones"].as_array().unwrap().len(),
+                 serde_json::to_string_pretty(&r).unwrap());
     }
 
     #[tokio::test]
