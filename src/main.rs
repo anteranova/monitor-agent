@@ -1356,6 +1356,57 @@ async fn procesar_comando(cfg: &Config,
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
+        Some("listar_tablas_bd") => {
+            // Task: tablas de la base de datos del recurso guardado.
+            // La conexión se carga del SQLite local (las credenciales
+            // no viajan en el task) y la consulta va en segundo plano
+            // para no frenar el bucle de métricas.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                match bd::cargar_recurso(bd, comando) {
+                    Ok(conexion) => {
+                        let task_id = task_id.to_string();
+                        let salida = salida.clone();
+                        tokio::spawn(async move {
+                            let resultado = bd::listar_tablas(conexion).await;
+                            let _ = salida.send(serde_json::json!({
+                                "tipo": "task_respuesta", "task_id": task_id,
+                                "resultado": resultado}));
+                        });
+                    }
+                    Err(e) => {
+                        let resultado = bd::respuesta_error_listar(e);
+                        let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+                    }
+                }
+            }
+        }
+        Some("consultar_tabla_bd") => {
+            // Task: una página de filas de una tabla del recurso
+            // guardado, de solo lectura. Igual que listar_tablas_bd:
+            // carga local y consulta en segundo plano.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let preparada = bd::consulta_desde_json(comando)
+                    .and_then(|consulta| {
+                        bd::cargar_recurso(bd, comando).map(|conexion| (conexion, consulta))
+                    });
+                match preparada {
+                    Ok((conexion, consulta)) => {
+                        let task_id = task_id.to_string();
+                        let salida = salida.clone();
+                        tokio::spawn(async move {
+                            let resultado = bd::consultar_tabla(conexion, consulta).await;
+                            let _ = salida.send(serde_json::json!({
+                                "tipo": "task_respuesta", "task_id": task_id,
+                                "resultado": resultado}));
+                        });
+                    }
+                    Err(e) => {
+                        let resultado = bd::respuesta_error_consultar(comando, e);
+                        let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
