@@ -1,5 +1,5 @@
 // Recursos de conexión a bases de datos (tasks probar_conexion_bd,
-// guardar_recurso_bd y listar_recursos_bd).
+// guardar_recurso_bd, listar_recursos_bd y borrar_recurso_bd).
 //
 // Las credenciales viven SOLO en el SQLite local del agente (tabla
 // recursos_bd): el centro las manda una vez en el task de guardado y
@@ -407,6 +407,27 @@ pub fn listar_recursos(bd: &rusqlite::Connection) -> Value {
     }
 }
 
+/// Task borrar_recurso_bd: elimina el recurso (credenciales
+/// incluidas) del SQLite local. Idempotente: si ya no existe,
+/// responde ok para que el centro pueda borrar su metadato.
+pub fn borrar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Value {
+    let recurso_id = texto(comando, "recurso_id");
+    if !uuid_valido(&recurso_id) {
+        return json!({ "ok": false, "error": "recurso_id no es un UUID válido" });
+    }
+    if let Err(e) = asegurar_tabla_recursos(bd) {
+        return json!({ "ok": false, "error": e });
+    }
+    match bd.execute("DELETE FROM recursos_bd WHERE id=?1", rusqlite::params![recurso_id]) {
+        Ok(_) => {
+            println!("Recurso de base de datos {recurso_id} borrado en el agente.");
+            json!({ "ok": true })
+        }
+        Err(e) => json!({ "ok": false,
+            "error": format!("no se pudo borrar el recurso: {e}") }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +567,23 @@ mod tests {
         assert_eq!(r["ok"], true, "respuesta: {r}");
         assert!(r["bases_datos"].as_array().unwrap()
             .iter().any(|b| b == "master"));
+    }
+    #[test]
+    fn borrar_recurso_es_idempotente() {
+        let bd = bd_memoria();
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        let r = guardar_recurso(&bd, &json!({
+            "recurso_id": id,
+            "conexion": { "tipo": "sqlite", "nombre": "Local", "ruta": "/tmp/x.db" }
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+        let r = borrar_recurso(&bd, &json!({ "recurso_id": id }));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(listar_recursos(&bd)["recursos"].as_array().unwrap().len(), 0);
+        // Borrar otra vez no falla.
+        let r = borrar_recurso(&bd, &json!({ "recurso_id": id }));
+        assert_eq!(r["ok"], true, "{r}");
+        let r = borrar_recurso(&bd, &json!({ "recurso_id": "no-es-uuid" }));
+        assert_eq!(r["ok"], false);
     }
 }

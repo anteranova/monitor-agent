@@ -1349,6 +1349,13 @@ async fn procesar_comando(cfg: &Config,
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
+        Some("borrar_recurso_bd") => {
+            // Task: borrar el recurso guardado en el agente.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = bd::borrar_recurso(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
         _ => {}
     }
 }
