@@ -1,10 +1,10 @@
 [package]
 name = "farant-agent"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -14,6 +14,17 @@ chrono = "0.4"
 futures-util = "0.3"
 bytes = "1"
 sha2 = "0.10"
+# Drivers de bases de datos para los tasks de recursos BD (src/bd.rs).
+# Puros en Rust para compilar igual en Linux y Windows (mingw):
+# mysql con compresión en Rust (no zlib del sistema) y tiberius 0.12
+# con rustls/ring (la 0.13 arrastra aws-lc-rs, problemático en mingw).
+postgres = "0.19"
+mysql = { version = "28", default-features = false, features = ["default-rust", "client_ed25519", "client_parsec"] }
+tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

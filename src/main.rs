@@ -4,6 +4,8 @@
 // bidireccional: por ella suben los consumos cada 10 segundos y las
 // respuestas de tasks, y bajan los comandos. Sin polling.
 // El histórico se guarda en un SQLite local. Windows y Linux.
+mod bd;
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use sysinfo::{Disks, ProcessesToUpdate, System, Users};
@@ -120,8 +122,34 @@ fn abrir_bd() -> rusqlite::Connection {
         CREATE TABLE IF NOT EXISTS configuracion_local (
             clave TEXT PRIMARY KEY,
             valor TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS recursos_bd (
+            id TEXT PRIMARY KEY,
+            nombre TEXT NOT NULL DEFAULT '',
+            tipo TEXT NOT NULL,
+            host TEXT NOT NULL DEFAULT '',
+            puerto INTEGER,
+            usuario TEXT NOT NULL DEFAULT '',
+            contrasena TEXT NOT NULL DEFAULT '',
+            base_datos TEXT NOT NULL DEFAULT '',
+            ruta TEXT NOT NULL DEFAULT '',
+            creado_en TEXT NOT NULL,
+            actualizado_en TEXT NOT NULL
         );",
     ).expect("no se pudo crear la tabla de métricas");
+    // El histórico guarda también las credenciales de los recursos
+    // de base de datos: solo el dueño puede leerlo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // También el WAL/SHM: el WAL puede llevar páginas con las
+        // credenciales recién guardadas.
+        for sufijo in ["", "-wal", "-shm"] {
+            let ruta = format!("{}{sufijo}", ruta_bd().display());
+            let _ = std::fs::set_permissions(&ruta,
+                std::fs::Permissions::from_mode(0o600));
+        }
+    }
     bd
 }
 
@@ -399,6 +427,8 @@ fn desinstalar_servicio_systemd() {
 }
 
 fn main() {
+    #[cfg(unix)]
+    unsafe { libc::umask(0o077); }
     #[cfg(windows)]
     {
         let args: Vec<String> = std::env::args().collect();
@@ -1283,6 +1313,39 @@ async fn procesar_comando(cfg: &Config,
         Some("desinstalar_agente") => {
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
                 let resultado = tarea_desinstalar_agente(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("probar_conexion_bd") => {
+            // Task: probar una conexión a base de datos y listar sus
+            // bases. En segundo plano: puede tardar hasta 8 s y no
+            // debe frenar el bucle de métricas. Las credenciales del
+            // task no se registran ni se devuelven.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let conexion = comando.get("conexion").cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = bd::probar_conexion(&conexion).await;
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
+        Some("guardar_recurso_bd") => {
+            // Task: guardar el recurso (credenciales incluidas) solo
+            // en el SQLite local del agente.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = bd::guardar_recurso(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("listar_recursos_bd") => {
+            // Task: recursos guardados, sin usuario ni contraseña.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = bd::listar_recursos(bd);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
