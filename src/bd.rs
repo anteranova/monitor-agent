@@ -690,7 +690,7 @@ struct ColumnaBd {
     /// contrario (mismo criterio que en esquema_bd).
     valores_enum: Vec<String>,
     /// PostgreSQL: tipo SQL al que castear un parámetro de texto
-    /// ($1::numeric, $1::"esquema"."enum"…). Vacío en el resto de
+    /// ($1::text::numeric, $1::text::"esquema"."enum"…). Vacío en el resto de
     /// motores, que convierten el parámetro según la columna.
     tipo_cast: String,
 }
@@ -1336,7 +1336,7 @@ fn categoria_numerica(tipo: &str, columna: &ColumnaBd)
         "postgresql" => match base {
             "smallint" | "integer" | "bigint" => Some(Entera),
             // numeric/money/oid viajan como texto y se castean en el
-            // SQL ($1::numeric): sin perder precisión por un float.
+            // SQL ($1::text::numeric): sin perder precisión por un float.
             "numeric" | "money" | "oid" => Some(Decimal),
             "real" | "double precision" => Some(Real),
             _ => None,
@@ -1543,10 +1543,13 @@ fn es_texto_postgresql(columna: &ColumnaBd) -> bool {
 }
 
 /// Condición «columna = parámetro» (o IS NULL) para el WHERE. En
-/// PostgreSQL el texto se castea al tipo de la columna
-/// ($1::numeric, $1::date…), salvo en tipos definidos por el usuario
-/// (enums), donde se compara como texto para que una clave con un
-/// valor fuera del enum no falle al castear.
+/// PostgreSQL el texto se castea al tipo de la columna pasando por
+/// text ($1::text::uuid, $1::text::numeric…): con un solo cast el
+/// servidor infiere el parámetro como el tipo destino y el driver
+/// no sabe serializar texto contra uuid/numeric/fechas/json…
+/// («error serializing parameter»). Salvo en tipos definidos por el
+/// usuario (enums), donde se compara como texto para que una clave
+/// con un valor fuera del enum no falle al castear.
 fn condicion_igualdad(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
                       indice: usize) -> String {
     let q = citar_identificador(tipo, &columna.nombre);
@@ -1557,7 +1560,7 @@ fn condicion_igualdad(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
             if columna.tipo_base == "user-defined" {
                 format!("{q}::text = ${indice}")
             } else {
-                format!("{q} = ${indice}::{}", columna.tipo_cast)
+                format!("{q} = ${indice}::text::{}", columna.tipo_cast)
             }
         }
         _ => format!("{q} = {}", marcador(tipo, indice)),
@@ -1567,7 +1570,8 @@ fn condicion_igualdad(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
 /// Asignación «columna = parámetro» (o NULL) para el SET. En
 /// PostgreSQL el texto se castea también a los tipos definidos por
 /// el usuario (el enum de destino), porque ahí sí hay que escribir
-/// un valor de ese tipo.
+/// un valor de ese tipo; siempre pasando por text, como en
+/// condicion_igualdad.
 fn asignacion(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
               indice: usize) -> String {
     let q = citar_identificador(tipo, &columna.nombre);
@@ -1575,7 +1579,7 @@ fn asignacion(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
         ValorParam::Nulo => format!("{q} = NULL"),
         ValorParam::Texto(_) if tipo == "postgresql"
             && !es_texto_postgresql(columna) => {
-            format!("{q} = ${indice}::{}", columna.tipo_cast)
+            format!("{q} = ${indice}::text::{}", columna.tipo_cast)
         }
         _ => format!("{q} = {}", marcador(tipo, indice)),
     }
@@ -4559,5 +4563,156 @@ mod tests {
     #[ignore]
     async fn listar_tablas_sqlserver_real() {
         listar_tablas_real("FARANT_TEST_SQLSERVER", "sqlserver").await;
+    }
+
+    #[test]
+    fn postgresql_texto_castea_pasando_por_text() {
+        // Con $1::uuid el servidor infiere el parámetro como uuid y
+        // el driver no serializa texto contra ese tipo («error
+        // serializing parameter» al filtrar por una FK uuid); el
+        // doble cast deja el parámetro como text. Igual para
+        // numeric, fechas, json y enums en el SET.
+        let texto = ValorParam::Texto("x".into());
+        for (tipo_base, tipo_cast) in [
+            ("uuid", "uuid"),
+            ("numeric", "numeric"),
+            ("date", "date"),
+            ("timestamp with time zone", "timestamp with time zone"),
+            ("jsonb", "jsonb"),
+            ("array", "integer[]"),
+        ] {
+            let mut columna = ColumnaBd::nueva(
+                "c".into(), tipo_base.into(), tipo_base.into());
+            columna.tipo_cast = tipo_cast.into();
+            assert_eq!(
+                condicion_igualdad("postgresql", &columna, &texto, 1),
+                format!("\"c\" = $1::text::{tipo_cast}"));
+            assert_eq!(
+                asignacion("postgresql", &columna, &texto, 2),
+                format!("\"c\" = $2::text::{tipo_cast}"));
+        }
+        // Enum (user-defined): en el WHERE se compara como texto y
+        // en el SET se castea pasando por text.
+        let mut columna = ColumnaBd::nueva(
+            "estado".into(), "estado_enum".into(), "user-defined".into());
+        columna.tipo_cast = "\"public\".\"estado_enum\"".into();
+        assert_eq!(
+            condicion_igualdad("postgresql", &columna, &texto, 1),
+            "\"estado\"::text = $1");
+        assert_eq!(
+            asignacion("postgresql", &columna, &texto, 1),
+            "\"estado\" = $1::text::\"public\".\"estado_enum\"");
+        // Texto de verdad: sin cast.
+        let columna = ColumnaBd::nueva(
+            "nombre".into(), "text".into(), "text".into());
+        assert_eq!(
+            condicion_igualdad("postgresql", &columna, &texto, 1),
+            "\"nombre\" = $1");
+    }
+
+    /// Regresión del «error serializing parameter 0» al pulsar «Ver»
+    /// en una FK uuid (alertas.server_id → servidores.id): filtro y
+    /// clave/cambios con uuid, numeric, timestamptz, jsonb y enum
+    /// contra un PostgreSQL real. Crea y borra sus tablas; solo a
+    /// mano con --ignored y FARANT_TEST_PG_* + _BASE_DATOS.
+    #[tokio::test]
+    #[ignore]
+    async fn postgresql_filtro_uuid_real() {
+        let Some(mut conexion_json) =
+            conexion_desde_entorno("FARANT_TEST_PG", "postgresql")
+            else { return };
+        let Ok(base_datos) = std::env::var("FARANT_TEST_PG_BASE_DATOS")
+            else { return };
+        conexion_json["base_datos"] = json!(base_datos);
+        let conexion = ConexionBd::desde_json(&conexion_json).unwrap();
+        let servidor = "86ff4909-958f-418d-83d5-23486e5e922c";
+        let conexion_setup = conexion.clone();
+        tokio::task::spawn_blocking(move || {
+            let conexion = conexion_setup;
+            let mut cliente =
+                conectar_postgresql_escritura(&conexion).unwrap();
+            cliente.batch_execute(
+                "DROP TABLE IF EXISTS farant_test_alertas; \
+                 DROP TABLE IF EXISTS farant_test_servidores; \
+                 DROP TYPE IF EXISTS farant_test_estado; \
+                 CREATE TYPE farant_test_estado AS ENUM ('activo','pausado'); \
+                 CREATE TABLE farant_test_servidores (\
+                   id uuid PRIMARY KEY, nombre text, \
+                   precio numeric(10,2), creado timestamptz, \
+                   datos jsonb, estado farant_test_estado); \
+                 CREATE TABLE farant_test_alertas (\
+                   id uuid PRIMARY KEY, \
+                   server_id uuid REFERENCES farant_test_servidores(id));",
+            ).unwrap();
+            cliente.execute(
+                "INSERT INTO farant_test_servidores VALUES \
+                 ($1::text::uuid, 'AWS', 12.50, \
+                  '2026-12-19T10:00:00Z'::text::timestamptz, \
+                  '{\"a\":1}'::text::jsonb, 'activo'::text::farant_test_estado), \
+                 ('11111111-1111-1111-1111-111111111111'::text::uuid, \
+                  'Otro', 1, now(), '{}'::text::jsonb, \
+                  'pausado'::text::farant_test_estado)",
+                &[&servidor],
+            ).unwrap();
+            cliente.execute(
+                "INSERT INTO farant_test_alertas VALUES \
+                 ('22222222-2222-2222-2222-222222222222'::text::uuid, \
+                  $1::text::uuid)",
+                &[&servidor],
+            ).unwrap();
+        }).await.unwrap();
+        let local = bd_memoria();
+        let id = "123e4567-e89b-12d3-a456-426614174003";
+        let r = guardar_recurso(&local, &json!({
+            "recurso_id": id, "conexion": conexion_json,
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+        // El caso de la captura: «Ver» filtra servidores por su id.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "farant_test_servidores",
+            "esquema": "public", "pagina": 1,
+            "filtro_columna": "id", "filtro_valor": servidor,
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["total"], 1, "{r}");
+        // Y alertas por la FK uuid.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "farant_test_alertas",
+            "esquema": "public", "pagina": 1,
+            "filtro_columna": "server_id", "filtro_valor": servidor,
+        })).await;
+        assert_eq!(r["total"], 1, "{r}");
+        // Filtros de texto contra numeric/timestamptz/jsonb/enum.
+        for (columna, valor) in [
+            ("precio", "12.50"),
+            ("creado", "2026-12-19T10:00:00Z"),
+            ("datos", "{\"a\": 1}"),
+            ("estado", "activo"),
+        ] {
+            let r = consultar(&local, json!({
+                "recurso_id": id, "tabla": "farant_test_servidores",
+                "esquema": "public", "pagina": 1,
+                "filtro_columna": columna, "filtro_valor": valor,
+            })).await;
+            assert_eq!(r["total"], 1, "{columna}: {r}");
+        }
+        // Actualizar con clave uuid y cambios de esos tipos.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "farant_test_servidores",
+            "esquema": "public",
+            "clave": { "id": servidor },
+            "cambios": { "precio": "99.99", "estado": "pausado",
+                         "datos": "{\"b\":2}" },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 1 }), "{r}");
+        tokio::task::spawn_blocking(move || {
+            let mut cliente =
+                conectar_postgresql_escritura(&conexion).unwrap();
+            cliente.batch_execute(
+                "DROP TABLE farant_test_alertas; \
+                 DROP TABLE farant_test_servidores; \
+                 DROP TYPE farant_test_estado;",
+            ).unwrap();
+        }).await.unwrap();
     }
 }
