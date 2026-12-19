@@ -32,10 +32,16 @@ que las dos versiones escriban sin pelearse.
 ## Servicios versionados (desde 0.5.8)
 
 - El servicio lleva la versión en el nombre:
-  - Windows: `FarantAgent-<version>` (visible «Farant Agent <version>»),
-    ejecutable copiado a `ProgramData\Farant\bin\farant-agent-<version>.exe`.
-  - Linux: `farant-agent-<version>.service`,
-    ejecutable en `/usr/local/bin/farant-agent-<version>`.
+  - Windows: `FarantAgent-<version>` (visible «Farant Agent <version>»).
+  - Linux: `farant-agent-<version>.service`.
+  - El ejecutable vive donde el usuario puso el primero (corrección
+    de David, 19 dic 2026, desde 0.7.10): el instalador no lo copia
+    a ninguna carpeta y el auto-update descarga la nueva versión
+    junto a la actual, para que el usuario vea en qué versión está
+    y pueda borrarla a mano. Antes de 0.7.10 se copiaba solo a
+    `ProgramData\Farant\bin` (Windows) o `/usr/local/bin` (Linux);
+    esa carpeta legada solo se consulta para desinstalar versiones
+    viejas, nunca para instalar.
 - Al instalar, el servicio antiguo sin versión (`FarantAgent` /
   `farant-agent`) se para y se borra: migración automática. Otros
   servicios versionados se quedan corriendo.
@@ -48,7 +54,7 @@ que las dos versiones escriban sin pelearse.
    hash) y el agente lo comprueba en cada ciclo o por comando. Como
    los comandos solo llegan a la versión más alta, solo ella inicia
    la actualización.
-2. Descarga el ejecutable nuevo a la carpeta `bin` versionada,
+2. Descarga el ejecutable nuevo junto al actual, en la carpeta del usuario,
    verifica el hash (y firma cuando haya certificado) y crea/arranca
    el servicio de la versión nueva.
 3. La nueva conecta y el centro empieza a priorizarla sola; la

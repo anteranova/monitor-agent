@@ -286,21 +286,14 @@ fn medir(sistema: &mut System, discos: &mut Disks) -> (f32, f32, f32, Vec<DiscoM
 
 #[cfg(windows)]
 fn instalar_servicio_windows() {
-    // Doble clic: copiarse a la carpeta de datos con nombre versionado,
-    // crear el servicio FarantAgent-<version>, arrancarlo y cerrarse.
-    // El servicio antiguo sin versión se para y se borra (migración);
-    // otros servicios versionados se quedan corriendo: cada versión
-    // funciona independiente y el centro prioriza la más alta.
-    let exe = std::env::current_exe().expect("ruta del ejecutable");
-    let destino_dir = carpeta_datos().join("bin");
-    let _ = std::fs::create_dir_all(&destino_dir);
-    let destino = destino_dir.join(format!("farant-agent-{VERSION}.exe"));
-    if exe != destino {
-        if let Err(e) = std::fs::copy(&exe, &destino) {
-            eprintln!("No se pudo copiar a {}: {e}. Ejecuta el ejecutable como administrador.", destino.display());
-            std::process::exit(1);
-        }
-    }
+    // Doble clic: crear el servicio FarantAgent-<version> apuntando a
+    // ESTE ejecutable, donde el usuario lo puso, arrancarlo y cerrarse.
+    // Nunca se copia a otra carpeta: el usuario decide dónde vive el
+    // agente y puede ver/borrar cada versión ahí. El servicio antiguo
+    // sin versión se para y se borra (migración); otros servicios
+    // versionados se quedan corriendo: cada versión funciona
+    // independiente y el centro prioriza la más alta.
+    let destino = std::env::current_exe().expect("ruta del ejecutable");
     // Migración: fuera el servicio sin versión de antes de 0.5.8.
     let _ = std::process::Command::new("sc.exe").args(["stop", "FarantAgent"]).output();
     let _ = std::process::Command::new("sc.exe").args(["delete", "FarantAgent"]).output();
@@ -465,17 +458,24 @@ fn main() {
     }
 }
 
+/// Contenido de la unidad systemd: ExecStart apunta al ejecutable
+/// tal como está, en la carpeta que eligió el usuario. Nunca se
+/// copia a /usr/local/bin ni a ninguna otra carpeta.
+#[cfg(not(windows))]
+fn unidad_systemd(exe: &std::path::Path) -> String {
+    // systemd: comillas para rutas con espacios, %% para que un %
+    // literal no se interprete como especificador.
+    let ruta = exe.to_string_lossy().replace('%', "%%").replace('"', "\\\"");
+    format!(
+        "[Unit]\nDescription=Farant Agent {VERSION}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=\"{ruta}\" --servicio\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n")
+}
+
 #[cfg(not(windows))]
 fn instalar_servicio_systemd() {
     let exe = std::env::current_exe().expect("ruta del ejecutable");
-    let destino = format!("/usr/local/bin/farant-agent-{VERSION}");
-    if exe.to_string_lossy() != destino {
-        if let Err(e) = std::fs::copy(&exe, &destino) {
-            eprintln!("No se pudo copiar a {destino}: {e}. Ejecútalo con sudo.");
-            std::process::exit(1);
-        }
+    {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
     }
     // Migración: fuera la unidad sin versión de antes de 0.5.8. Otras
     // unidades versionadas se quedan corriendo: cada versión funciona
@@ -484,8 +484,7 @@ fn instalar_servicio_systemd() {
         .args(["disable", "--now", "farant-agent"]).output();
     let _ = std::fs::remove_file("/etc/systemd/system/farant-agent.service");
     let nombre = nombre_servicio();
-    let unidad = format!(
-        "[Unit]\nDescription=Farant Agent {VERSION}\nAfter=network-online.target\nWants=network-online.target\n\n         [Service]\nExecStart={destino} --servicio\nRestart=always\nRestartSec=5\n\n         [Install]\nWantedBy=multi-user.target\n");
+    let unidad = unidad_systemd(&exe);
     if let Err(e) = std::fs::write(format!("/etc/systemd/system/{nombre}.service"), unidad) {
         eprintln!("No se pudo crear el servicio: {e}. Ejecútalo con sudo.");
         std::process::exit(1);
@@ -961,15 +960,51 @@ async fn conexion_persistente(
 }
 
 
-/// Ruta donde vive el ejecutable de una versión instalada: en Windows
-/// la carpeta bin de datos, en Linux /usr/local/bin. Es donde lo deja
-/// la instalación y de donde --uninstall lo borra después.
+/// Nombre de fichero del ejecutable de una versión.
+fn nombre_ejecutable(version: &str) -> String {
+    if cfg!(windows) { format!("farant-agent-{version}.exe") }
+    else { format!("farant-agent-{version}") }
+}
+
+/// Carpeta donde vive este ejecutable: la que eligió el usuario al
+/// poner el primero. Las actualizaciones se instalan siempre ahí,
+/// nunca en una carpeta decidida por nosotros.
+fn carpeta_ejecutable() -> PathBuf {
+    std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Ruta donde debe quedar el ejecutable de una versión: junto al
+/// actual, en la carpeta del usuario.
 fn ruta_ejecutable_version(version: &str) -> PathBuf {
+    carpeta_ejecutable().join(nombre_ejecutable(version))
+}
+
+/// Carpeta donde las versiones anteriores a 0.7.10 se copiaban solas
+/// (ProgramData\Farant\bin en Windows, /usr/local/bin en Linux). Solo
+/// se consulta para poder desinstalar esas versiones viejas; nunca
+/// se instala nada nuevo ahí.
+fn ruta_ejecutable_legado(version: &str) -> PathBuf {
     if cfg!(windows) {
-        carpeta_datos().join("bin").join(format!("farant-agent-{version}.exe"))
+        carpeta_datos().join("bin").join(nombre_ejecutable(version))
     } else {
-        PathBuf::from(format!("/usr/local/bin/farant-agent-{version}"))
+        PathBuf::from("/usr/local/bin").join(nombre_ejecutable(version))
     }
+}
+
+/// Ruta real de una versión ya instalada: la propia es este mismo
+/// ejecutable (se llame como se llame); otra versión se busca junto
+/// a este y, si no está, en la carpeta legada de antes de 0.7.10.
+fn ruta_ejecutable_existente(version: &str) -> PathBuf {
+    if version == VERSION {
+        if let Ok(exe) = std::env::current_exe() { return exe; }
+    }
+    let junto = ruta_ejecutable_version(version);
+    if junto.exists() { return junto; }
+    let legado = ruta_ejecutable_legado(version);
+    if legado.exists() { return legado; }
+    junto
 }
 
 fn version_valida(v: &str) -> bool {
@@ -1043,8 +1078,10 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
         return serde_json::json!({"ok": false, "version": version,
             "error": "el checksum del ejecutable descargado no coincide; no se ha ejecutado nada"});
     }
+    // Junto a este ejecutable, en la carpeta que eligió el usuario.
+    // Si no se puede escribir ahí se devuelve el error: nunca se
+    // guarda en otra carpeta por nuestra cuenta.
     let destino = ruta_ejecutable_version(version);
-    if let Some(dir) = destino.parent() { let _ = std::fs::create_dir_all(dir); }
     if let Err(e) = std::fs::write(&destino, &binario) {
         return serde_json::json!({"ok": false, "error": format!("no se pudo guardar en {}: {e}", destino.display())});
     }
@@ -1057,9 +1094,9 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
     // versión sigue corriendo y el centro priorizará la nueva.
     match std::process::Command::new(&destino).output() {
         Ok(salida) if salida.status.success() => {
-            println!("Actualización: servicio de la versión {version} instalado.");
-            serde_json::json!({"ok": true, "version": version,
-                "detalle": "descargado, checksum verificado y servicio instalado"})
+            println!("Actualización: servicio de la versión {version} instalado en {}.", destino.display());
+            serde_json::json!({"ok": true, "version": version, "ruta": destino.display().to_string(),
+                "detalle": format!("descargado junto al ejecutable actual en {}, checksum verificado y servicio instalado", destino.display())})
         }
         Ok(salida) => serde_json::json!({"ok": false, "version": version,
             "error": format!("el instalador de {version} falló: {}",
@@ -1079,7 +1116,7 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
     if !version_valida(version) {
         return serde_json::json!({"ok": false, "error": "versión no válida"});
     }
-    let exe = ruta_ejecutable_version(version);
+    let exe = ruta_ejecutable_existente(version);
     if !exe.exists() {
         return serde_json::json!({"ok": true, "version": version,
             "detalle": "esa versión no estaba instalada en este servidor"});
@@ -1087,24 +1124,27 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
     if version == VERSION {
         // Desinstalarse a uno mismo: auxiliar desacoplado que espera a
         // que respondamos, ejecuta --uninstall y borra el ejecutable.
+        // La carpeta la elige el usuario y puede llevar apóstrofos:
+        // se escapan para PowerShell ('') y para sh ('\'').
+        #[cfg(windows)]
+        let ruta = exe.display().to_string().replace('\'', "''");
         #[cfg(windows)]
         let lanzado = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-                   &format!("Start-Sleep 3; & '{}' --uninstall; Start-Sleep 2; Remove-Item -Force '{}'",
-                            exe.display(), exe.display())])
+                   &format!("Start-Sleep 3; & '{ruta}' --uninstall; Start-Sleep 2; Remove-Item -Force '{ruta}'")])
             .spawn();
+        #[cfg(not(windows))]
+        let ruta = exe.display().to_string().replace('\'', "'\\''");
         #[cfg(not(windows))]
         // systemd-run lo saca del cgroup de este servicio: si no, al
         // parar el servicio systemd mataria tambien al auxiliar antes
         // de borrar el ejecutable.
         let lanzado = std::process::Command::new("systemd-run")
             .args(["--collect", &format!("--unit=farant-desinstalar-{version}"),
-                   "sh", "-c", &format!("sleep 3; '{}' --uninstall; rm -f '{}'",
-                                        exe.display(), exe.display())])
+                   "sh", "-c", &format!("sleep 3; '{ruta}' --uninstall; rm -f '{ruta}'")])
             .spawn()
             .or_else(|_| std::process::Command::new("sh")
-                .args(["-c", &format!("sleep 3; '{}' --uninstall; rm -f '{}'",
-                                      exe.display(), exe.display())])
+                .args(["-c", &format!("sleep 3; '{ruta}' --uninstall; rm -f '{ruta}'")])
                 .spawn());
         return match lanzado {
             Ok(_) => serde_json::json!({"ok": true, "version": version,
@@ -1522,5 +1562,38 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     }
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
+    }
+}
+
+#[cfg(test)]
+mod pruebas_rutas {
+    use super::*;
+
+    #[test]
+    fn la_actualizacion_cae_junto_al_ejecutable_actual() {
+        // La carpeta del ejecutable en marcha es la que eligió el
+        // usuario: la nueva versión va ahí, no a ProgramData ni a
+        // /usr/local/bin.
+        let destino = ruta_ejecutable_version("9.9.9");
+        assert_eq!(destino.parent(), Some(carpeta_ejecutable().as_path()));
+        assert_eq!(destino.file_name().unwrap().to_string_lossy(),
+                   nombre_ejecutable("9.9.9"));
+        assert_ne!(destino, ruta_ejecutable_legado("9.9.9"));
+    }
+
+    #[test]
+    fn la_propia_version_es_este_ejecutable() {
+        assert_eq!(ruta_ejecutable_existente(VERSION),
+                   std::env::current_exe().unwrap());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn la_unidad_systemd_apunta_a_la_carpeta_elegida() {
+        let unidad = unidad_systemd(
+            std::path::Path::new("/home/usuario/mis cosas/farant-agent-0.7.10"));
+        assert!(unidad.contains(
+            "ExecStart=\"/home/usuario/mis cosas/farant-agent-0.7.10\" --servicio"));
+        assert!(!unidad.contains("/usr/local/bin"));
     }
 }
