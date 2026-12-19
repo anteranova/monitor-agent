@@ -373,7 +373,25 @@ fn desinstalar_servicio_windows() {
     // tocan. La configuración y el histórico local se conservan.
     let nombres: Vec<String> = vec![format!("FarantAgent-{VERSION}")];
     for nombre in &nombres {
+        // Si el servicio ya no existe, ya está desinstalado: éxito,
+        // para que quien nos llamó pueda borrar el ejecutable.
+        let consulta = std::process::Command::new("sc.exe").args(["query", nombre]).output();
+        if !matches!(&consulta, Ok(s) if s.status.success()) {
+            println!("No había servicio {nombre} instalado. Nada que desinstalar.");
+            continue;
+        }
         let _ = std::process::Command::new("sc.exe").args(["stop", nombre]).output();
+        // sc stop es asíncrono: esperar a que el proceso del servicio
+        // salga de verdad. Si no, su ejecutable sigue bloqueado y al
+        // intentar borrarlo queda como residuo.
+        for _ in 0..60 {
+            match std::process::Command::new("sc.exe").args(["query", nombre]).output() {
+                Ok(s) if s.status.success()
+                    && String::from_utf8_lossy(&s.stdout).contains("STOPPED") => break,
+                Ok(s) if !s.status.success() => break,
+                _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+            }
+        }
         match std::process::Command::new("sc.exe").args(["delete", nombre]).output() {
             Ok(salida) if salida.status.success() => println!("Servicio {nombre} desinstalado."),
             _ => {
@@ -790,6 +808,7 @@ async fn ejecutar_agente() {
     // su monitorización cada 10 s y mantiene su escucha. Si dos
     // versiones corren a la vez, el centro detecta las dos conexiones
     // y prioriza la más alta para tasks y estado; esta no nota nada.
+    registrar_ejecutables_conocidos();
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     // Timeouts siempre: si el centro se cae o se queda colgado, ningun
     // envio bloquea el bucle; a los 15 s se da por fallido y el ciclo
@@ -993,18 +1012,173 @@ fn ruta_ejecutable_legado(version: &str) -> PathBuf {
     }
 }
 
-/// Ruta real de una versión ya instalada: la propia es este mismo
-/// ejecutable (se llame como se llame); otra versión se busca junto
-/// a este y, si no está, en la carpeta legada de antes de 0.7.10.
-fn ruta_ejecutable_existente(version: &str) -> PathBuf {
-    if version == VERSION {
-        if let Ok(exe) = std::env::current_exe() { return exe; }
+/// Ruta del ejecutable según el BINARY_PATH_NAME de `sc qc`.
+fn extraer_ruta_binpath_windows(texto: &str) -> Option<PathBuf> {
+    for linea in texto.lines() {
+        if !linea.contains("BINARY_PATH_NAME") { continue; }
+        let valor = linea.split_once(':')?.1.trim();
+        let ruta = if let Some(resto) = valor.strip_prefix('"') {
+            resto.split('"').next()?
+        } else {
+            valor.split(" --").next()?.trim()
+        };
+        if !ruta.is_empty() { return Some(PathBuf::from(ruta)); }
     }
-    let junto = ruta_ejecutable_version(version);
-    if junto.exists() { return junto; }
-    let legado = ruta_ejecutable_legado(version);
-    if legado.exists() { return legado; }
-    junto
+    None
+}
+
+/// Ruta del ejecutable según el ExecStart de una unidad systemd.
+fn extraer_ruta_execstart(texto: &str) -> Option<PathBuf> {
+    for linea in texto.lines() {
+        let Some(valor) = linea.trim().strip_prefix("ExecStart=") else { continue };
+        let valor = valor.trim();
+        let ruta = if let Some(resto) = valor.strip_prefix('"') {
+            // Dentro de comillas systemd escapa \" y %% es un % literal.
+            let mut ruta = String::new();
+            let mut chars = resto.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => { if let Some(siguiente) = chars.next() { ruta.push(siguiente); } }
+                    '%' => { let _ = chars.next(); ruta.push('%'); }
+                    _ => ruta.push(c),
+                }
+            }
+            ruta
+        } else {
+            valor.split_whitespace().next()?.replace("%%", "%")
+        };
+        if !ruta.is_empty() { return Some(PathBuf::from(ruta)); }
+    }
+    None
+}
+
+/// Ruta a la que apunta el servicio de esa versión, si está
+/// registrado: es donde vive de verdad su ejecutable, aunque no
+/// esté junto al nuestro (p. ej. el usuario lo movió de carpeta).
+fn ruta_desde_servicio(version: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let salida = std::process::Command::new("sc.exe")
+            .args(["qc", &format!("FarantAgent-{version}")]).output().ok()?;
+        extraer_ruta_binpath_windows(&String::from_utf8_lossy(&salida.stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        let unidad = format!("/etc/systemd/system/farant-agent-{version}.service");
+        extraer_ruta_execstart(&std::fs::read_to_string(unidad).ok()?)
+    }
+}
+
+/// Todas las rutas donde puede estar el ejecutable de una versión:
+/// este mismo si es la propia, la que diga su servicio, junto al
+/// actual en la carpeta del usuario y la legada de antes de 0.7.10.
+/// Al desinstalar hay que borrarlas todas: si solo se borra una, la
+/// otra copia queda como residuo.
+fn rutas_ejecutable_version(version: &str) -> Vec<PathBuf> {
+    let mut rutas: Vec<PathBuf> = Vec::new();
+    let mut anadir = |ruta: PathBuf| {
+        if !rutas.contains(&ruta) { rutas.push(ruta); }
+    };
+    if version == VERSION {
+        if let Ok(exe) = std::env::current_exe() { anadir(exe); }
+    }
+    if let Some(ruta) = ruta_desde_servicio(version) { anadir(ruta); }
+    // Rutas registradas al instalar/arrancar cada versión: en Linux
+    // una versión vieja podía vivir a la vez en la carpeta donde el
+    // usuario puso el ejecutable y en /usr/local/bin (se copiaba
+    // sola), y sin este registro la copia de la carpeta del usuario
+    // quedaba como residuo al borrarla desde otra carpeta.
+    if let Some(registradas) = leer_registro_ejecutables().get(version) {
+        for ruta in registradas { anadir(PathBuf::from(ruta)); }
+    }
+    anadir(ruta_ejecutable_version(version));
+    anadir(ruta_ejecutable_legado(version));
+    rutas
+}
+
+/// Registro local de dónde vive el ejecutable de cada versión
+/// (carpeta de datos, junto a la configuración; no es configuración
+/// ni histórico, solo rutas para poder borrar sin dejar residuos).
+fn ruta_registro_ejecutables() -> PathBuf {
+    carpeta_datos().join("ejecutables.json")
+}
+
+fn leer_registro_ejecutables() -> std::collections::BTreeMap<String, Vec<String>> {
+    std::fs::read_to_string(ruta_registro_ejecutables()).ok()
+        .and_then(|texto| serde_json::from_str(&texto).ok())
+        .unwrap_or_default()
+}
+
+fn registrar_ejecutable(version: &str, ruta: &std::path::Path) {
+    let mut registro = leer_registro_ejecutables();
+    let rutas = registro.entry(version.to_string()).or_default();
+    let ruta = ruta.display().to_string();
+    if rutas.contains(&ruta) { return; }
+    rutas.push(ruta);
+    let _ = std::fs::create_dir_all(carpeta_datos());
+    let _ = std::fs::write(ruta_registro_ejecutables(),
+                           serde_json::to_string_pretty(&registro).unwrap_or_default());
+}
+
+fn olvidar_ejecutable(version: &str) {
+    let mut registro = leer_registro_ejecutables();
+    if registro.remove(version).is_some() {
+        let _ = std::fs::write(ruta_registro_ejecutables(),
+                               serde_json::to_string_pretty(&registro).unwrap_or_default());
+    }
+}
+
+/// Al arrancar, anota dónde vive esta versión y dónde dicen las
+/// unidades systemd que viven las demás, para que borrar cualquiera
+/// de ellas no deje su ejecutable como residuo.
+fn registrar_ejecutables_conocidos() {
+    if let Ok(exe) = std::env::current_exe() {
+        registrar_ejecutable(VERSION, &exe);
+    }
+    #[cfg(not(windows))]
+    if let Ok(entradas) = std::fs::read_dir("/etc/systemd/system") {
+        for entrada in entradas.flatten() {
+            let nombre = entrada.file_name().to_string_lossy().to_string();
+            if let Some(version) = nombre.strip_prefix("farant-agent-")
+                .and_then(|resto| resto.strip_suffix(".service")) {
+                if version_valida(version) {
+                    if let Some(ruta) = ruta_desde_servicio(version) {
+                        registrar_ejecutable(version, &ruta);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ruta real de una versión ya instalada: la primera de sus rutas
+/// posibles que exista.
+fn ruta_ejecutable_existente(version: &str) -> PathBuf {
+    let rutas = rutas_ejecutable_version(version);
+    rutas.iter().find(|r| r.exists()).cloned()
+        .unwrap_or_else(|| ruta_ejecutable_version(version))
+}
+
+/// Borra los ejecutables dados reintentando durante unos 30 s: en
+/// Windows el proceso del servicio tarda en salir tras el stop y
+/// mientras tanto el fichero está bloqueado; un único intento lo
+/// dejaba como residuo. Solo toca esas rutas exactas: ni otras
+/// versiones ni la configuración/histórico.
+fn borrar_ejecutables(rutas: &[PathBuf]) -> bool {
+    for intento in 0..60 {
+        let mut quedan = false;
+        for ruta in rutas {
+            if ruta.exists() && std::fs::remove_file(ruta).is_err() && ruta.exists() {
+                quedan = true;
+            }
+        }
+        if !quedan { return true; }
+        if intento < 59 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    rutas.iter().all(|r| !r.exists())
 }
 
 fn version_valida(v: &str) -> bool {
@@ -1094,6 +1268,7 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
     // versión sigue corriendo y el centro priorizará la nueva.
     match std::process::Command::new(&destino).output() {
         Ok(salida) if salida.status.success() => {
+            registrar_ejecutable(version, &destino);
             println!("Actualización: servicio de la versión {version} instalado en {}.", destino.display());
             serde_json::json!({"ok": true, "version": version, "ruta": destino.display().to_string(),
                 "detalle": format!("descargado junto al ejecutable actual en {}, checksum verificado y servicio instalado", destino.display())})
@@ -1106,21 +1281,80 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
     }
 }
 
+/// ¿Sigue registrado el servicio de esa versión?
+fn servicio_existe(version: &str) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("sc.exe")
+            .args(["query", &format!("FarantAgent-{version}")]).output()
+            .map(|s| s.status.success()).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(
+            &format!("/etc/systemd/system/farant-agent-{version}.service")).exists()
+    }
+}
+
+/// Quita el servicio de una versión sin pasar por su ejecutable:
+/// hace falta cuando el ejecutable ya no está donde se buscaba y
+/// antes se respondía «no instalada» dejando el servicio huérfano.
+/// Solo toca el servicio de esa versión.
+fn desinstalar_servicio_directo(version: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let nombre = format!("FarantAgent-{version}");
+        if !servicio_existe(version) { return true; }
+        let _ = std::process::Command::new("sc.exe").args(["stop", &nombre]).output();
+        for _ in 0..60 {
+            match std::process::Command::new("sc.exe").args(["query", &nombre]).output() {
+                Ok(s) if s.status.success()
+                    && String::from_utf8_lossy(&s.stdout).contains("STOPPED") => break,
+                Ok(s) if !s.status.success() => break,
+                _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+            }
+        }
+        std::process::Command::new("sc.exe").args(["delete", &nombre]).output()
+            .map(|s| s.status.success()).unwrap_or(false)
+            || !servicio_existe(version)
+    }
+    #[cfg(not(windows))]
+    {
+        let unidad = format!("/etc/systemd/system/farant-agent-{version}.service");
+        if !std::path::Path::new(&unidad).exists() { return true; }
+        let _ = std::process::Command::new("systemctl")
+            .args(["disable", "--now", &format!("farant-agent-{version}")]).output();
+        let borrada = std::fs::remove_file(&unidad).is_ok()
+            || !std::path::Path::new(&unidad).exists();
+        let _ = std::process::Command::new("systemctl").arg("daemon-reload").output();
+        borrada
+    }
+}
+
 /// Task desinstalar_agente: ejecuta --uninstall con el ejecutable de
 /// esa versión (solo desinstala su propio servicio) y después borra
-/// el ejecutable. Si es esta misma versión, se responde primero y un
-/// proceso auxiliar hace el trabajo unos segundos después, cuando la
-/// respuesta ya ha salido.
+/// TODAS las copias de su ejecutable (carpeta del usuario, servicio,
+/// registro y legada), sin tocar otras versiones ni la
+/// configuración/histórico. Si es esta misma versión, se responde
+/// primero y un proceso auxiliar hace el trabajo unos segundos
+/// después, cuando la respuesta ya ha salido.
 fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
     let version = comando.get("version").and_then(|v| v.as_str()).unwrap_or("");
     if !version_valida(version) {
         return serde_json::json!({"ok": false, "error": "versión no válida"});
     }
-    let exe = ruta_ejecutable_existente(version);
-    if !exe.exists() {
+    // Anotar antes de borrar dónde viven las versiones: el registro
+    // y las unidades son la única pista de las copias fuera de esta
+    // carpeta (en Linux, la de la carpeta del usuario).
+    registrar_ejecutables_conocidos();
+    let existentes: Vec<PathBuf> = rutas_ejecutable_version(version).into_iter()
+        .filter(|r| r.exists()).collect();
+    if existentes.is_empty() && !servicio_existe(version) {
         return serde_json::json!({"ok": true, "version": version,
             "detalle": "esa versión no estaba instalada en este servidor"});
     }
+    let exe = existentes.first().cloned()
+        .unwrap_or_else(|| ruta_ejecutable_existente(version));
     if version == VERSION {
         // Desinstalarse a uno mismo: auxiliar desacoplado que espera a
         // que respondamos, ejecuta --uninstall y borra el ejecutable.
@@ -1129,22 +1363,38 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
         #[cfg(windows)]
         let ruta = exe.display().to_string().replace('\'', "''");
         #[cfg(windows)]
+        let lista = existentes.iter()
+            .map(|r| format!("'{}'", r.display().to_string().replace('\'', "''")))
+            .collect::<Vec<_>>().join(",");
+        #[cfg(windows)]
+        // Reintentar el borrado: el proceso del servicio tarda en
+        // salir y mientras tanto el ejecutable está bloqueado.
         let lanzado = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-                   &format!("Start-Sleep 3; & '{ruta}' --uninstall; Start-Sleep 2; Remove-Item -Force '{ruta}'")])
+                   &format!("Start-Sleep 3; & '{ruta}' --uninstall; foreach ($r in @({lista})) {{ for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $r); $i++) {{ try {{ Remove-Item -LiteralPath $r -Force -ErrorAction Stop }} catch {{ Start-Sleep 1 }} }} }}")])
             .spawn();
         #[cfg(not(windows))]
         let ruta = exe.display().to_string().replace('\'', "'\\''");
         #[cfg(not(windows))]
+        let lista = existentes.iter()
+            .map(|r| format!("'{}'", r.display().to_string().replace('\'', "'\\''")))
+            .collect::<Vec<_>>().join(" ");
+        #[cfg(not(windows))]
         // systemd-run lo saca del cgroup de este servicio: si no, al
         // parar el servicio systemd mataria tambien al auxiliar antes
-        // de borrar el ejecutable.
+        // de borrar el ejecutable. Se borran todas las copias de esta
+        // versión (carpeta del usuario y legada), con reintentos.
+        let guion = format!(
+            "sleep 3; '{ruta}' --uninstall; for r in {lista}; do i=0; \
+             while [ -e \"$r\" ] && [ $i -lt 60 ]; do rm -f \"$r\"; \
+             i=$((i+1)); [ -e \"$r\" ] && sleep 1; done; done");
+        #[cfg(not(windows))]
         let lanzado = std::process::Command::new("systemd-run")
             .args(["--collect", &format!("--unit=farant-desinstalar-{version}"),
-                   "sh", "-c", &format!("sleep 3; '{ruta}' --uninstall; rm -f '{ruta}'")])
+                   "sh", "-c", &guion])
             .spawn()
             .or_else(|_| std::process::Command::new("sh")
-                .args(["-c", &format!("sleep 3; '{ruta}' --uninstall; rm -f '{ruta}'")])
+                .args(["-c", &guion])
                 .spawn());
         return match lanzado {
             Ok(_) => serde_json::json!({"ok": true, "version": version,
@@ -1153,22 +1403,29 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
                 "error": format!("no se pudo lanzar la desinstalación: {e}")}),
         };
     }
-    let salida = std::process::Command::new(&exe).arg("--uninstall").output();
-    match salida {
-        Ok(s) if s.status.success() => {
-            let borrado = std::fs::remove_file(&exe).is_ok() || !exe.exists();
-            println!("Versión {version} desinstalada y ejecutable {}.",
-                     if borrado { "borrado" } else { "no borrado" });
-            serde_json::json!({"ok": borrado, "version": version,
-                "detalle": if borrado { "servicio desinstalado y ejecutable borrado" }
-                           else { "servicio desinstalado pero no se pudo borrar el ejecutable" }})
-        }
-        Ok(s) => serde_json::json!({"ok": false, "version": version,
-            "error": format!("--uninstall de {version} falló: {}",
-                String::from_utf8_lossy(&s.stderr).trim())}),
-        Err(e) => serde_json::json!({"ok": false, "version": version,
-            "error": format!("no se pudo ejecutar --uninstall: {e}")}),
+    // Desinstalar su servicio con su propio --uninstall; si su
+    // ejecutable ya no está o eso falla, quitar el servicio
+    // directamente. Después borrar todas las copias del ejecutable.
+    let mut desinstalado = false;
+    if exe.exists() {
+        desinstalado = std::process::Command::new(&exe).arg("--uninstall").output()
+            .map(|s| s.status.success()).unwrap_or(false);
     }
+    if !desinstalado {
+        desinstalado = desinstalar_servicio_directo(version);
+    }
+    let borrado = borrar_ejecutables(&existentes);
+    if borrado { olvidar_ejecutable(version); }
+    println!("Versión {version} desinstalada: servicio {}, ejecutable {}.",
+             if desinstalado { "fuera" } else { "no se pudo quitar" },
+             if borrado { "borrado" } else { "no borrado" });
+    serde_json::json!({"ok": desinstalado && borrado, "version": version,
+        "detalle": match (desinstalado, borrado) {
+            (true, true) => "servicio desinstalado y ejecutable borrado",
+            (true, false) => "servicio desinstalado pero no se pudo borrar el ejecutable",
+            (false, true) => "ejecutable borrado pero no se pudo quitar el servicio",
+            (false, false) => "no se pudo desinstalar ni borrar el ejecutable",
+        }})
 }
 
 async fn procesar_comando(cfg: &Config,
@@ -1585,6 +1842,86 @@ mod pruebas_rutas {
     fn la_propia_version_es_este_ejecutable() {
         assert_eq!(ruta_ejecutable_existente(VERSION),
                    std::env::current_exe().unwrap());
+    }
+
+    #[test]
+    fn se_lee_la_ruta_del_servicio_en_linux_y_windows() {
+        // En Linux la copia que corría podía estar en /usr/local/bin
+        // y la de la carpeta del usuario en otro sitio: hay que
+        // conocer ambas para no dejar residuo al borrar.
+        assert_eq!(
+            extraer_ruta_execstart(
+                "[Service]\nExecStart=\"/opt/farant-agent/farant-agent-0.7.9\" --servicio\n"),
+            Some(PathBuf::from("/opt/farant-agent/farant-agent-0.7.9")));
+        assert_eq!(
+            extraer_ruta_binpath_windows(
+                "        BINARY_PATH_NAME   : \"C:\\ProgramData\\Farant\\bin\\farant-agent-0.7.9.exe\" --servicio\n"),
+            Some(PathBuf::from("C:\\ProgramData\\Farant\\bin\\farant-agent-0.7.9.exe")));
+    }
+
+    #[test]
+    fn borrar_ejecutables_borra_todas_las_copias() {
+        let carpeta = std::env::temp_dir()
+            .join(format!("farant-prueba-borrado-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(carpeta.join("usuario"));
+        let _ = std::fs::create_dir_all(carpeta.join("legada"));
+        let copias = vec![
+            carpeta.join("usuario/farant-agent-9.9.9"),
+            carpeta.join("legada/farant-agent-9.9.9"),
+        ];
+        for copia in &copias { std::fs::write(copia, b"x").unwrap(); }
+        let otra = carpeta.join("usuario/farant-agent-9.9.8");
+        std::fs::write(&otra, b"x").unwrap();
+        assert!(borrar_ejecutables(&copias));
+        assert!(copias.iter().all(|c| !c.exists()));
+        assert!(otra.exists(), "no se tocan otras versiones");
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    /// Escenario real de Linux (19 dic 2026): la versión a borrar
+    /// vivía en /usr/local/bin (de ahí corría su servicio) y también
+    /// en la carpeta donde el usuario puso el ejecutable al
+    /// instalar; al borrarla solo desaparecía una copia. Ignorada
+    /// por defecto porque toca /etc/systemd/system y /usr/local/bin;
+    /// se ejecuta a mano como root.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore]
+    fn desinstalar_borra_la_copia_de_la_carpeta_del_usuario_y_la_legada() {
+        let version = "9.9.9";
+        let carpeta_usuario = std::env::temp_dir()
+            .join(format!("farant-prueba-usuario-{}", std::process::id()));
+        let datos = std::env::temp_dir()
+            .join(format!("farant-prueba-datos-{}", std::process::id()));
+        std::fs::create_dir_all(&carpeta_usuario).unwrap();
+        std::fs::create_dir_all(&datos).unwrap();
+        std::env::set_var("FARANT_DATA_DIR", &datos);
+        let copia_usuario = carpeta_usuario.join(nombre_ejecutable(version));
+        let copia_legada = ruta_ejecutable_legado(version);
+        let unidad = format!("/etc/systemd/system/farant-agent-{version}.service");
+        // Ejecutable de mentira: su --uninstall quita la unidad.
+        let guion = format!("#!/bin/sh\nrm -f {unidad}\nexit 0\n");
+        for copia in [&copia_usuario, &copia_legada] {
+            std::fs::write(copia, &guion).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(copia,
+                std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(&unidad, format!(
+            "[Service]\nExecStart=\"{}\" --servicio\n", copia_legada.display())).unwrap();
+        // La copia de la carpeta del usuario consta en el registro,
+        // como la anotó esa versión al instalarse/arrancar.
+        registrar_ejecutable(version, &copia_usuario);
+
+        let resultado = tarea_desinstalar_agente(
+            &serde_json::json!({"version": version}));
+
+        assert_eq!(resultado["ok"], true, "resultado: {resultado}");
+        assert!(!copia_usuario.exists(), "residuo en la carpeta del usuario");
+        assert!(!copia_legada.exists(), "residuo en la carpeta legada");
+        assert!(!std::path::Path::new(&unidad).exists(), "unidad huérfana");
+        let _ = std::fs::remove_dir_all(&carpeta_usuario);
+        let _ = std::fs::remove_dir_all(&datos);
     }
 
     #[cfg(not(windows))]

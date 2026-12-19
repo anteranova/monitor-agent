@@ -81,3 +81,14 @@ auxiliar desacoplado lo hace tras responder). Flujo: probar una
 versión en algunos servidores, instalarla en todos y, tras un tiempo
 de gracia, borrar la antigua en todos. Requiere agente >= 0.7.2 en el
 servidor para recibir la orden.
+
+## Desinstalación sin residuos en Linux (0.7.11)
+
+En Linux una versión vieja podía vivir a la vez en la carpeta donde
+el usuario puso el ejecutable y en `/usr/local/bin` (antes de 0.7.10
+se copiaba sola), y al borrarla solo desaparecía una copia. Desde
+0.7.11 el agente registra en `ejecutables.json` (carpeta de datos)
+dónde vive cada versión al arrancar/actualizar, y al desinstalar
+borra todas las copias conocidas (servicio, registro, carpeta del
+usuario y legada) con reintentos; si el ejecutable ya no está,
+quita el servicio directamente en vez de responder «no instalada».
