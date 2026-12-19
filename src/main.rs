@@ -1432,6 +1432,37 @@ async fn procesar_comando(cfg: &Config,
                 }
             }
         }
+        Some("actualizar_fila_bd") => {
+            // Task: UPDATE de una fila del recurso guardado, validado
+            // contra el catálogo y parametrizado. Único task que
+            // escribe en la base de datos del cliente. Igual que
+            // consultar_tabla_bd: carga local y trabajo en segundo
+            // plano; los valores no se registran.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let preparada = bd::actualizacion_desde_json(comando)
+                    .and_then(|actualizacion| {
+                        bd::cargar_recurso(bd, comando)
+                            .map(|conexion| (conexion, actualizacion))
+                    });
+                match preparada {
+                    Ok((conexion, actualizacion)) => {
+                        let task_id = task_id.to_string();
+                        let salida = salida.clone();
+                        tokio::spawn(async move {
+                            let resultado =
+                                bd::actualizar_fila(conexion, actualizacion).await;
+                            let _ = salida.send(serde_json::json!({
+                                "tipo": "task_respuesta", "task_id": task_id,
+                                "resultado": resultado}));
+                        });
+                    }
+                    Err(e) => {
+                        let resultado = bd::respuesta_error_actualizar(e);
+                        let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

@@ -1,6 +1,7 @@
 // Recursos de conexión a bases de datos (tasks probar_conexion_bd,
 // guardar_recurso_bd, listar_recursos_bd, borrar_recurso_bd,
-// listar_tablas_bd, consultar_tabla_bd y esquema_bd).
+// listar_tablas_bd, consultar_tabla_bd, esquema_bd y
+// actualizar_fila_bd).
 //
 // Las credenciales viven SOLO en el SQLite local del agente (tabla
 // recursos_bd): el centro las manda una vez en el task de guardado y
@@ -29,6 +30,9 @@ const POR_PAGINA: u64 = 100;
 const MAX_TABLAS_ESQUEMA: usize = 2_000;
 const MAX_COLUMNAS_ESQUEMA: usize = 50_000;
 const MAX_RELACIONES_ESQUEMA: usize = 20_000;
+/// Etiquetas enum leídas de pg_enum en esquema_bd (mismo criterio:
+/// error claro en vez de truncar en silencio).
+const MAX_VALORES_ENUM: usize = 50_000;
 
 /// Conexión tal como llega en el task. Todos los campos son
 /// opcionales en el JSON; la validación de qué hace falta para cada
@@ -150,6 +154,18 @@ fn resultado_error(error: String, contrasena: &str) -> Value {
 // ---------- Prueba de conexión por tipo ----------
 
 fn conectar_postgresql(c: &ConexionBd) -> Result<postgres::Client, String> {
+    conectar_postgresql_modo(c, true)
+}
+
+/// Conexión de escritura: SOLO para actualizar_fila_bd. El resto de
+/// tasks abren la sesión en solo lectura.
+fn conectar_postgresql_escritura(c: &ConexionBd) -> Result<postgres::Client, String> {
+    conectar_postgresql_modo(c, false)
+}
+
+fn conectar_postgresql_modo(c: &ConexionBd, solo_lectura: bool)
+    -> Result<postgres::Client, String>
+{
     let mut config = postgres::Config::new();
     config.host(&c.host)
         .port(c.puerto_efectivo().unwrap_or(5432))
@@ -158,9 +174,13 @@ fn conectar_postgresql(c: &ConexionBd) -> Result<postgres::Client, String> {
         .dbname(if c.base_datos.is_empty() { "postgres" } else { &c.base_datos })
         .application_name("farant-agent")
         .connect_timeout(TIMEOUT_CONEXION)
-        // Solo lectura y con límite de tiempo por sentencia: el
-        // agente nunca escribe en la base de datos del cliente.
-        .options("-c statement_timeout=5000 -c default_transaction_read_only=on");
+        // Límite de tiempo por sentencia y, salvo en
+        // actualizar_fila_bd, sesión en solo lectura.
+        .options(if solo_lectura {
+            "-c statement_timeout=5000 -c default_transaction_read_only=on"
+        } else {
+            "-c statement_timeout=5000"
+        });
     config.connect(postgres::NoTls).map_err(|e| error_postgres(&e))
 }
 
@@ -286,6 +306,27 @@ fn abrir_sqlite(c: &ConexionBd) -> Result<rusqlite::Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ).map_err(|e| format!("SQLite: {e}"))?;
     bd.busy_timeout(TIMEOUT_CONEXION)
+        .map_err(|e| format!("SQLite: {e}"))?;
+    Ok(bd)
+}
+
+/// Apertura de escritura: SOLO para actualizar_fila_bd. Sin
+/// SQLITE_OPEN_CREATE: el fichero debe existir ya, como en lectura.
+/// Las claves foráneas se activan para que un UPDATE no pueda dejar
+/// referencias rotas (el resto de motores las impone siempre).
+fn abrir_sqlite_escritura(c: &ConexionBd) -> Result<rusqlite::Connection, String> {
+    use rusqlite::OpenFlags;
+    let ruta = std::path::Path::new(&c.ruta);
+    if !ruta.is_file() {
+        return Err(format!("SQLite: no existe el fichero {}", c.ruta));
+    }
+    let bd = rusqlite::Connection::open_with_flags(
+        ruta,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ).map_err(|e| format!("SQLite: {e}"))?;
+    bd.busy_timeout(TIMEOUT_CONEXION)
+        .map_err(|e| format!("SQLite: {e}"))?;
+    bd.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| format!("SQLite: {e}"))?;
     Ok(bd)
 }
@@ -480,30 +521,39 @@ pub fn borrar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Value {
     }
 }
 
-// ---------- Listar tablas, consultar una tabla y esquema completo ----------
+// ---------- Listar tablas, consultar, esquema y actualizar fila ----------
 //
 // Tasks listar_tablas_bd {recurso_id}, consultar_tabla_bd
 // {recurso_id, tabla, esquema, pagina, orden_columna,
-// orden_direccion} y esquema_bd {recurso_id}. La conexión se carga
+// orden_direccion, filtro_columna?, filtro_valor?}, esquema_bd
+// {recurso_id} y actualizar_fila_bd {recurso_id, tabla, esquema,
+// clave:{col:valor}, cambios:{col:valor}}. La conexión se carga
 // del recurso guardado en el SQLite local (las credenciales nunca
 // viajan en estos tasks ni en las respuestas).
 //
 // esquema_bd devuelve, en una sola respuesta, las mismas tablas y
-// vistas que listar_tablas_bd con todas sus columnas (tipo, nullable
-// y clave primaria) y las relaciones de clave foránea reales (una
-// fila por par de columnas en las compuestas), leídas de los
-// catálogos de cada motor. El esquema va como null en SQLite (no
-// tiene esquemas) y el nombre de la relación como null en SQLite
-// (sus claves foráneas no tienen nombre); en MySQL/MariaDB el
-// esquema es la base de datos, igual que en listar_tablas_bd.
+// vistas que listar_tablas_bd con todas sus columnas (tipo, nullable,
+// clave primaria y valores_enum: las etiquetas del enum real en
+// PostgreSQL, las del enum(...) en MySQL/MariaDB y las de un
+// CHECK(col IN (...)) en SQLite/SQL Server; vacío si la columna no
+// es enum) y las relaciones de clave foránea reales (una fila por
+// par de columnas en las compuestas), leídas de los catálogos de
+// cada motor. El esquema va como null en SQLite (no tiene esquemas)
+// y el nombre de la relación como null en SQLite (sus claves
+// foráneas no tienen nombre); en MySQL/MariaDB el esquema es la base
+// de datos, igual que en listar_tablas_bd.
 //
-// Seguridad: tabla y columna de orden se validan contra el catálogo
-// real de la base de datos (information_schema / sys / sqlite_master)
-// y solo entonces se citan como identificadores según el dialecto;
-// la dirección es asc/desc y LIMIT/OFFSET son enteros validados.
-// Nunca se interpola texto libre del task en el SQL. Todo es SELECT
+// Seguridad: tabla y columnas (orden, filtro, clave y cambios) se
+// validan contra el catálogo real de la base de datos
+// (information_schema / sys / sqlite_master) y solo entonces se
+// citan como identificadores según el dialecto; la dirección es
+// asc/desc, LIMIT/OFFSET son enteros validados y los valores viajan
+// SIEMPRE como parámetros enlazados, nunca interpolados (null es
+// IS NULL / SET NULL, sin parámetro). Nunca se interpola texto libre
+// del task en el SQL. Salvo actualizar_fila_bd todo es SELECT
 // (PostgreSQL además abre la sesión en solo lectura y SQLite abre el
-// fichero en solo lectura), con los mismos timeouts que la prueba de
+// fichero en solo lectura); actualizar_fila_bd abre conexión de
+// escritura solo para ese task. Mismos timeouts que la prueba de
 // conexión y errores sin contraseña (limpiar_error).
 
 #[derive(Clone)]
@@ -530,6 +580,9 @@ struct ColumnaEsquema {
     tipo: String,
     nullable: bool,
     clave_primaria: bool,
+    /// Etiquetas del enum si la columna lo es; vacío en caso
+    /// contrario (ver la cabecera de la sección).
+    valores_enum: Vec<String>,
 }
 
 struct TablaEsquema {
@@ -629,6 +682,29 @@ struct ColumnaBd {
     tipo: String,
     /// Tipo base en minúsculas para decidir conversión y ordenación.
     tipo_base: String,
+    clave_primaria: bool,
+    /// Columna generada/calculada: se puede leer y filtrar, pero no
+    /// aparece en los cambios de actualizar_fila_bd.
+    generada: bool,
+    /// Etiquetas del enum si la columna lo es; vacío en caso
+    /// contrario (mismo criterio que en esquema_bd).
+    valores_enum: Vec<String>,
+    /// PostgreSQL: tipo SQL al que castear un parámetro de texto
+    /// ($1::numeric, $1::"esquema"."enum"…). Vacío en el resto de
+    /// motores, que convierten el parámetro según la columna.
+    tipo_cast: String,
+}
+
+impl ColumnaBd {
+    fn nueva(nombre: String, tipo: String, tipo_base: String) -> Self {
+        ColumnaBd {
+            nombre, tipo, tipo_base,
+            clave_primaria: false,
+            generada: false,
+            valores_enum: Vec::new(),
+            tipo_cast: String::new(),
+        }
+    }
 }
 
 struct ResultadoConsulta {
@@ -645,6 +721,21 @@ pub struct ConsultaTabla {
     pagina: u64,
     orden_columna: Option<String>,
     orden_direccion: String,
+    /// Filtro de igualdad opcional (columna, valor JSON escalar o
+    /// null para IS NULL). La columna se valida contra el catálogo.
+    filtro: Option<(String, Value)>,
+}
+
+/// Parámetros ya validados del task actualizar_fila_bd.
+#[derive(Clone)]
+pub struct ActualizacionFila {
+    tabla: String,
+    esquema: String,
+    /// Parejas columna=valor que identifican la fila (WHERE). No
+    /// vacía; si la tabla tiene clave primaria debe incluirla entera.
+    clave: Vec<(String, Value)>,
+    /// Parejas columna=valor a escribir (SET). No vacía.
+    cambios: Vec<(String, Value)>,
 }
 
 /// Texto exacto sin recortar: los nombres de tabla/columna pueden
@@ -686,12 +777,72 @@ pub fn consulta_desde_json(comando: &Value) -> Result<ConsultaTabla, String> {
         "desc" => "desc",
         _ => return Err("la dirección de ordenación debe ser asc o desc".into()),
     }.to_string();
+    // Filtro opcional: columna y valor van juntos. El valor puede ser
+    // null (IS NULL), pero tiene que venir en el task para no
+    // confundir «sin filtro» con «filtrar por nulo».
+    let filtro_columna = texto_exacto(comando, "filtro_columna");
+    let filtro = if filtro_columna.is_empty() {
+        if comando.get("filtro_valor").is_some_and(|v| !v.is_null()) {
+            return Err("filtro_valor sin filtro_columna: indica también \
+                        la columna del filtro".into());
+        }
+        None
+    } else {
+        let valor = comando.get("filtro_valor").cloned()
+            .ok_or_else(|| "falta filtro_valor para el filtro".to_string())?;
+        match valor {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            _ => return Err("filtro_valor debe ser texto, número, \
+                             booleano o null".into()),
+        }
+        Some((filtro_columna, valor))
+    };
     Ok(ConsultaTabla {
         tabla,
         esquema: texto_exacto(comando, "esquema"),
         pagina: pagina_desde_json(comando)?,
         orden_columna: if orden_columna.is_empty() { None } else { Some(orden_columna) },
         orden_direccion,
+        filtro,
+    })
+}
+
+/// Parejas columna=valor de un objeto del task (clave/cambios de
+/// actualizar_fila_bd). Debe ser un objeto no vacío con nombres de
+/// columna no vacíos; que existan se valida contra el catálogo.
+fn pares_desde_json(comando: &Value, campo: &str)
+    -> Result<Vec<(String, Value)>, String>
+{
+    let objeto = comando.get(campo).and_then(|v| v.as_object())
+        .ok_or_else(|| format!("«{campo}» debe ser un objeto de columna=valor"))?;
+    if objeto.is_empty() {
+        return Err(format!("«{campo}» no puede estar vacío"));
+    }
+    let mut pares = Vec::with_capacity(objeto.len());
+    for (columna, valor) in objeto {
+        if columna.is_empty() {
+            return Err(format!("«{campo}» contiene un nombre de columna vacío"));
+        }
+        pares.push((columna.clone(), valor.clone()));
+    }
+    Ok(pares)
+}
+
+/// Valida los parámetros del task actualizar_fila_bd (sin tocar la
+/// base de datos: tabla y columnas se validan luego contra el
+/// catálogo real).
+pub fn actualizacion_desde_json(comando: &Value)
+    -> Result<ActualizacionFila, String>
+{
+    let tabla = texto_exacto(comando, "tabla");
+    if tabla.is_empty() {
+        return Err("falta el nombre de la tabla".into());
+    }
+    Ok(ActualizacionFila {
+        tabla,
+        esquema: texto_exacto(comando, "esquema"),
+        clave: pares_desde_json(comando, "clave")?,
+        cambios: pares_desde_json(comando, "cambios")?,
     })
 }
 
@@ -839,6 +990,827 @@ fn clausula_orden(tipo: &str, columnas: &[ColumnaBd],
     clausula
 }
 
+// ---------- Valores enum de una columna ----------
+//
+// PostgreSQL los da el catálogo (pg_enum). En el resto hay que
+// parsearlos de la definición: enum('a','b') de MySQL/MariaDB y
+// CHECK(col IN ('a','b')) de SQLite/SQL Server. Los parsers trabajan
+// sobre Vec<char> y solo aceptan listas de literales de cadena: si
+// la definición no encaja exactamente, la columna queda sin enum
+// (valores_enum vacío) en vez de inventar valores.
+
+fn saltar_espacios(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+    i
+}
+
+/// ¿La palabra (sin distinguir mayúsculas) está en `i` con límites de
+/// palabra a ambos lados?
+fn palabra_en(chars: &[char], i: usize, palabra: &str) -> bool {
+    let letras: Vec<char> = palabra.chars().collect();
+    if i + letras.len() > chars.len() { return false; }
+    let es_letra = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    if i > 0 && es_letra(chars[i - 1]) { return false; }
+    if i + letras.len() < chars.len() && es_letra(chars[i + letras.len()]) {
+        return false;
+    }
+    chars[i..i + letras.len()].iter().zip(&letras)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Literal de cadena SQL en `i` (comilla simple, '' escapada; con
+/// `backslash`, también \' y \\ al estilo MySQL). Devuelve el valor
+/// y la posición tras la comilla de cierre.
+fn leer_literal(chars: &[char], i: usize, backslash: bool)
+    -> Option<(String, usize)>
+{
+    if chars.get(i) != Some(&'\'') { return None; }
+    let mut valor = String::new();
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\'' if chars.get(j + 1) == Some(&'\'') => {
+                valor.push('\'');
+                j += 2;
+            }
+            '\'' => return Some((valor, j + 1)),
+            '\\' if backslash && j + 1 < chars.len() => {
+                valor.push(match chars[j + 1] {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    otro => otro,
+                });
+                j += 2;
+            }
+            c => {
+                valor.push(c);
+                j += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Identificador en `i`: citado con "...", `...` o [...] (con el
+/// cierre duplicado como escape) o nombre simple. Devuelve el nombre
+/// sin citar y la posición siguiente.
+fn leer_identificador(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let (cierre, mut j) = match chars.get(i) {
+        Some('"') => ('"', i + 1),
+        Some('`') => ('`', i + 1),
+        Some('[') => (']', i + 1),
+        Some(c) if c.is_alphabetic() || *c == '_' => {
+            let mut nombre = String::new();
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '$') {
+                nombre.push(chars[j]);
+                j += 1;
+            }
+            return Some((nombre, j));
+        }
+        _ => return None,
+    };
+    let mut nombre = String::new();
+    while j < chars.len() {
+        if chars[j] == cierre {
+            if chars.get(j + 1) == Some(&cierre) {
+                nombre.push(cierre);
+                j += 2;
+            } else {
+                return Some((nombre, j + 1));
+            }
+        } else {
+            nombre.push(chars[j]);
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Lista ('a','b',…) tras un IN ya localizado: `i` apunta justo
+/// después de la palabra IN. Solo literales de cadena (con prefijo N
+/// opcional, estilo SQL Server); cualquier otra cosa no es un enum.
+fn lista_tras_in(chars: &[char], i: usize) -> Option<(Vec<String>, usize)> {
+    let mut j = saltar_espacios(chars, i);
+    if chars.get(j) != Some(&'(') { return None; }
+    j += 1;
+    let mut valores = Vec::new();
+    loop {
+        j = saltar_espacios(chars, j);
+        // Prefijo N de literal nacional (SQL Server).
+        if matches!(chars.get(j), Some('N') | Some('n'))
+            && chars.get(j + 1) == Some(&'\'') {
+            j += 1;
+        }
+        let (valor, siguiente) = leer_literal(chars, j, false)?;
+        valores.push(valor);
+        j = saltar_espacios(chars, siguiente);
+        match chars.get(j) {
+            Some(',') => { j += 1; }
+            Some(')') => return Some((valores, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+/// Intersección de dos listas de valores permitidos (varios CHECK
+/// sobre la misma columna se cumplen a la vez), en el orden de la
+/// primera.
+fn fusionar_valores_enum(actual: Vec<String>, nuevos: Vec<String>) -> Vec<String> {
+    if actual.is_empty() { return nuevos; }
+    actual.into_iter().filter(|v| nuevos.contains(v)).collect()
+}
+
+/// enum('a','b') de MySQL/MariaDB (information_schema.column_type).
+/// Vacío si el tipo no es un enum.
+fn valores_enum_mysql(column_type: &str) -> Vec<String> {
+    let chars: Vec<char> = column_type.chars().collect();
+    let i = saltar_espacios(&chars, 0);
+    if !palabra_en(&chars, i, "enum") { return Vec::new(); }
+    let mut j = saltar_espacios(&chars, i + 4);
+    if chars.get(j) != Some(&'(') { return Vec::new(); }
+    j += 1;
+    let mut valores = Vec::new();
+    loop {
+        j = saltar_espacios(&chars, j);
+        let Some((valor, siguiente)) = leer_literal(&chars, j, true)
+            else { return Vec::new() };
+        valores.push(valor);
+        j = saltar_espacios(&chars, siguiente);
+        match chars.get(j) {
+            Some(',') => { j += 1; }
+            Some(')') => return valores,
+            _ => return Vec::new(),
+        }
+    }
+}
+
+/// Fin (exclusivo) del paréntesis que abre en `i`, respetando
+/// literales e identificadores citados. None si no cierra.
+fn fin_parentesis(chars: &[char], i: usize) -> Option<usize> {
+    let mut profundidad = 0usize;
+    let mut j = i;
+    while j < chars.len() {
+        match chars[j] {
+            '\'' => { j = leer_literal(chars, j, false)?.1; }
+            '"' | '`' | '[' => { j = leer_identificador(chars, j)?.1; }
+            '(' => { profundidad += 1; j += 1; }
+            ')' => {
+                profundidad -= 1;
+                j += 1;
+                if profundidad == 0 { return Some(j); }
+            }
+            _ => { j += 1; }
+        }
+    }
+    None
+}
+
+/// CHECK(col IN (...)) de un CREATE TABLE de SQLite: mapa nombre de
+/// columna en minúsculas -> valores permitidos. Admite el CHECK en
+/// la columna o a nivel de tabla y formas como
+/// CHECK(col IN (...) OR col IS NULL). Un NOT IN no es un enum.
+fn valores_enum_check_sqlite(sql: &str)
+    -> std::collections::HashMap<String, Vec<String>>
+{
+    let chars: Vec<char> = sql.chars().collect();
+    let mut mapa: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            // No buscar CHECK dentro de un literal.
+            match leer_literal(&chars, i, false) {
+                Some((_, siguiente)) => { i = siguiente; continue; }
+                None => break,
+            }
+        }
+        if !palabra_en(&chars, i, "check") { i += 1; continue; }
+        let apertura = saltar_espacios(&chars, i + 5);
+        if chars.get(apertura) != Some(&'(') { i += 5; continue; }
+        let Some(fin) = fin_parentesis(&chars, apertura) else { break };
+        // Dentro del CHECK: patrones identificador IN (lista),
+        // saltando los literales para no casar texto entre comillas.
+        let mut j = apertura + 1;
+        while j + 1 < fin {
+            if chars[j] == '\'' {
+                match leer_literal(&chars, j, false) {
+                    Some((_, siguiente)) => { j = siguiente; continue; }
+                    None => break,
+                }
+            }
+            let Some((columna, tras_nombre)) = leer_identificador(&chars, j)
+                else { j += 1; continue };
+            let tras_espacios = saltar_espacios(&chars, tras_nombre);
+            if palabra_en(&chars, tras_espacios, "in") {
+                if let Some((valores, siguiente)) =
+                    lista_tras_in(&chars, tras_espacios + 2) {
+                    // col NOT IN (...) llega aquí como columna «not»:
+                    // no es un enum.
+                    if !columna.eq_ignore_ascii_case("not") {
+                        let clave = columna.to_lowercase();
+                        let actual = mapa.remove(&clave).unwrap_or_default();
+                        mapa.insert(clave,
+                                    fusionar_valores_enum(actual, valores));
+                    }
+                    j = siguiente;
+                    continue;
+                }
+            }
+            j = tras_nombre.max(j + 1);
+        }
+        i = fin;
+    }
+    mapa
+}
+
+/// Valores de un CHECK de SQL Server para su columna (la columna ya
+/// la da sys.check_constraints.parent_column_id): [col] IN ('a','b')
+/// o la cadena de igualdades [col]='a' OR [col]='b' que genera el
+/// diseñador. Vacío si la definición no encaja.
+fn valores_enum_check_sqlserver(definicion: &str, columna: &str) -> Vec<String> {
+    let chars: Vec<char> = definicion.chars().collect();
+    let mut igualdades: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            match leer_literal(&chars, i, false) {
+                Some((_, siguiente)) => { i = siguiente; continue; }
+                None => break,
+            }
+        }
+        let Some((nombre, tras_nombre)) = leer_identificador(&chars, i)
+            else { i += 1; continue };
+        if !nombre.eq_ignore_ascii_case(columna) {
+            i = tras_nombre.max(i + 1);
+            continue;
+        }
+        let j = saltar_espacios(&chars, tras_nombre);
+        if palabra_en(&chars, j, "in") {
+            if let Some((valores, _)) = lista_tras_in(&chars, j + 2) {
+                return valores;
+            }
+        }
+        if chars.get(j) == Some(&'=') {
+            let mut k = saltar_espacios(&chars, j + 1);
+            if matches!(chars.get(k), Some('N') | Some('n'))
+                && chars.get(k + 1) == Some(&'\'') {
+                k += 1;
+            }
+            if let Some((valor, siguiente)) = leer_literal(&chars, k, false) {
+                if !igualdades.contains(&valor) {
+                    igualdades.push(valor);
+                }
+                i = siguiente;
+                continue;
+            }
+        }
+        i = tras_nombre.max(i + 1);
+    }
+    igualdades
+}
+
+// ---------- Valores de filtro/clave/cambios como parámetros ----------
+
+/// Valor ya convertido según la columna, listo para enlazar como
+/// parámetro en cualquier motor. Nulo no se enlaza: es IS NULL en el
+/// WHERE y NULL en el SET.
+#[derive(Clone, Debug)]
+enum ValorParam {
+    Nulo,
+    Bool(bool),
+    Entero(i64),
+    EnteroSinSigno(u64),
+    Real(f64),
+    Texto(String),
+    Bytes(Vec<u8>),
+}
+
+fn es_columna_bool(tipo: &str, columna: &ColumnaBd) -> bool {
+    match tipo {
+        "postgresql" => columna.tipo_base == "boolean",
+        // MySQL no tiene booleanos: BOOLEAN es tinyint(1) y bit(1)
+        // también se usa como tal (igual que al leer filas).
+        "mysql" => columna.tipo.starts_with("tinyint(1)")
+            || columna.tipo == "bit(1)",
+        "sqlserver" => columna.tipo_base == "bit",
+        _ => columna.tipo_base.contains("bool"),
+    }
+}
+
+fn es_columna_blob(tipo: &str, columna: &ColumnaBd) -> bool {
+    match tipo {
+        "postgresql" => columna.tipo_base == "bytea",
+        "mysql" => matches!(columna.tipo_base.as_str(),
+            "tinyblob" | "blob" | "mediumblob" | "longblob"
+            | "binary" | "varbinary"),
+        "sqlserver" => matches!(columna.tipo_base.as_str(),
+            "binary" | "varbinary" | "image"),
+        _ => columna.tipo_base.contains("blob"),
+    }
+}
+
+fn es_columna_json(tipo: &str, columna: &ColumnaBd) -> bool {
+    match tipo {
+        "postgresql" => matches!(columna.tipo_base.as_str(), "json" | "jsonb"),
+        "mysql" => columna.tipo_base == "json",
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CategoriaNumerica { Entera, Decimal, Real }
+
+/// Categoría numérica de la columna; None si no es numérica (o es
+/// SQLite, donde la afinidad de la columna convierte el valor tal
+/// cual llega en JSON).
+fn categoria_numerica(tipo: &str, columna: &ColumnaBd)
+    -> Option<CategoriaNumerica>
+{
+    use CategoriaNumerica::*;
+    let base = columna.tipo_base.as_str();
+    match tipo {
+        "postgresql" => match base {
+            "smallint" | "integer" | "bigint" => Some(Entera),
+            // numeric/money/oid viajan como texto y se castean en el
+            // SQL ($1::numeric): sin perder precisión por un float.
+            "numeric" | "money" | "oid" => Some(Decimal),
+            "real" | "double precision" => Some(Real),
+            _ => None,
+        },
+        "mysql" => match base {
+            "tinyint" | "smallint" | "mediumint" | "int" | "bigint"
+            | "year" | "bit" => Some(Entera),
+            "decimal" | "numeric" => Some(Decimal),
+            "float" | "double" | "real" => Some(Real),
+            _ => None,
+        },
+        "sqlserver" => match base {
+            "tinyint" | "smallint" | "int" | "bigint" => Some(Entera),
+            // Como texto: SQL Server convierte nvarchar a
+            // decimal/money al comparar y al asignar.
+            "decimal" | "numeric" | "money" | "smallmoney" => Some(Decimal),
+            "float" | "real" => Some(Real),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// ¿Texto decimal válido (signo, dígitos, parte decimal y exponente
+/// opcionales)? Sin aceptar inf/NaN, que parse::<f64> sí aceptaría.
+fn es_decimal_valido(texto: &str) -> bool {
+    let mut digitos = 0;
+    let mut punto = false;
+    let mut exponente = false;
+    for (i, c) in texto.chars().enumerate() {
+        match c {
+            '0'..='9' => digitos += 1,
+            '+' | '-' if i == 0 || matches!(texto.chars().nth(i - 1),
+                                            Some('e') | Some('E')) => {}
+            '.' if !punto && !exponente => punto = true,
+            'e' | 'E' if !exponente && digitos > 0 => exponente = true,
+            _ => return false,
+        }
+    }
+    // Debe acabar en dígito: «1e» o «1e+» no son números.
+    digitos > 0 && texto.chars().last().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// «0x…» hexadecimal (el formato en que se devuelven los blobs) a
+/// bytes. None si no tiene esa forma.
+fn decodificar_hex_0x(texto: &str) -> Option<Vec<u8>> {
+    let hex = texto.strip_prefix("0x").or_else(|| texto.strip_prefix("0X"))?;
+    if hex.len() % 2 != 0 { return None; }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let mut chars = hex.chars();
+    while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
+        bytes.push(u8::from_str_radix(&format!("{a}{b}"), 16).ok()?);
+    }
+    Some(bytes)
+}
+
+fn entero_desde_numero(tipo: &str, columna: &ColumnaBd, numero: &serde_json::Number)
+    -> Result<ValorParam, String>
+{
+    if let Some(v) = numero.as_i64() {
+        return Ok(ValorParam::Entero(v));
+    }
+    if let Some(v) = numero.as_u64() {
+        // Solo MySQL/MariaDB tiene enteros sin signo de 64 bits.
+        return if tipo == "mysql" {
+            Ok(ValorParam::EnteroSinSigno(v))
+        } else {
+            Err(format!("el valor para «{}» supera el rango de la columna",
+                        columna.nombre))
+        };
+    }
+    match numero.as_f64() {
+        Some(v) if v.fract() == 0.0 && v >= i64::MIN as f64
+            && v <= i64::MAX as f64 => Ok(ValorParam::Entero(v as i64)),
+        _ => Err(format!("el valor para «{}» debe ser un número entero",
+                         columna.nombre)),
+    }
+}
+
+/// Convierte un valor JSON al tipo de la columna. Con
+/// `validar_enum`, un valor para una columna enum conocida debe ser
+/// una de sus etiquetas (filtro y cambios; en la clave no se valida,
+/// para poder identificar filas con valores fuera del CHECK).
+fn convertir_valor(tipo: &str, columna: &ColumnaBd, valor: &Value,
+                   validar_enum: bool) -> Result<ValorParam, String>
+{
+    if valor.is_null() {
+        return Ok(ValorParam::Nulo);
+    }
+    if validar_enum && !columna.valores_enum.is_empty() {
+        return match valor.as_str() {
+            Some(s) if columna.valores_enum.iter().any(|v| v == s) => {
+                Ok(ValorParam::Texto(s.to_string()))
+            }
+            _ => Err(format!(
+                "el valor para «{}» debe ser uno de: {}",
+                columna.nombre, columna.valores_enum.join(", "))),
+        };
+    }
+    if es_columna_bool(tipo, columna) {
+        return match valor {
+            Value::Bool(b) => Ok(ValorParam::Bool(*b)),
+            Value::Number(n) if n.as_i64() == Some(0) => Ok(ValorParam::Bool(false)),
+            Value::Number(n) if n.as_i64() == Some(1) => Ok(ValorParam::Bool(true)),
+            Value::String(s) => match s.trim().to_lowercase().as_str() {
+                "true" | "t" | "yes" | "on" | "1" => Ok(ValorParam::Bool(true)),
+                "false" | "f" | "no" | "off" | "0" => Ok(ValorParam::Bool(false)),
+                _ => Err(format!("el valor para «{}» debe ser booleano",
+                                 columna.nombre)),
+            },
+            _ => Err(format!("el valor para «{}» debe ser booleano",
+                             columna.nombre)),
+        };
+    }
+    if es_columna_blob(tipo, columna) {
+        return match valor.as_str() {
+            Some(s) => match decodificar_hex_0x(s) {
+                Some(bytes) => Ok(ValorParam::Bytes(bytes)),
+                // En PostgreSQL el texto se castea a bytea (formato
+                // \x… o escape); en el resto son los bytes del texto.
+                None if tipo == "postgresql" => {
+                    Ok(ValorParam::Texto(s.to_string()))
+                }
+                None => Ok(ValorParam::Bytes(s.as_bytes().to_vec())),
+            },
+            None => Err(format!("el valor para «{}» debe ser texto \
+                                 hexadecimal 0x…", columna.nombre)),
+        };
+    }
+    if es_columna_json(tipo, columna)
+        && matches!(valor, Value::Object(_) | Value::Array(_)) {
+        return Ok(ValorParam::Texto(valor.to_string()));
+    }
+    if let Some(categoria) = categoria_numerica(tipo, columna) {
+        return match (categoria, valor) {
+            (CategoriaNumerica::Entera, Value::Number(n)) => {
+                entero_desde_numero(tipo, columna, n)
+            }
+            (CategoriaNumerica::Entera, Value::String(s)) => {
+                let s = s.trim();
+                if let Ok(v) = s.parse::<i64>() {
+                    Ok(ValorParam::Entero(v))
+                } else if tipo == "mysql" {
+                    s.parse::<u64>().map(ValorParam::EnteroSinSigno)
+                        .map_err(|_| format!(
+                            "el valor para «{}» debe ser un número entero",
+                            columna.nombre))
+                } else {
+                    Err(format!("el valor para «{}» debe ser un número entero",
+                                columna.nombre))
+                }
+            }
+            (CategoriaNumerica::Decimal, Value::Number(n)) => {
+                Ok(ValorParam::Texto(n.to_string()))
+            }
+            (CategoriaNumerica::Decimal, Value::String(s)) => {
+                let s = s.trim();
+                if es_decimal_valido(s) {
+                    Ok(ValorParam::Texto(s.to_string()))
+                } else {
+                    Err(format!("el valor para «{}» debe ser un número",
+                                columna.nombre))
+                }
+            }
+            (CategoriaNumerica::Real, Value::Number(n)) => {
+                Ok(ValorParam::Real(n.as_f64().unwrap_or(0.0)))
+            }
+            (CategoriaNumerica::Real, Value::String(s)) => {
+                s.trim().parse::<f64>().map(ValorParam::Real)
+                    .map_err(|_| format!("el valor para «{}» debe ser un número",
+                                         columna.nombre))
+            }
+            _ => Err(format!("el valor para «{}» debe ser un número",
+                             columna.nombre)),
+        };
+    }
+    // Texto y resto de tipos (fechas, uuid, enum sin validar…): el
+    // motor convierte el texto según la columna; un número o un
+    // booleano JSON se escriben tal cual.
+    match valor {
+        Value::String(s) => Ok(ValorParam::Texto(s.clone())),
+        Value::Number(n) => Ok(ValorParam::Texto(n.to_string())),
+        Value::Bool(b) => Ok(ValorParam::Texto(b.to_string())),
+        _ => Err(format!("valor no válido para la columna «{}»",
+                         columna.nombre)),
+    }
+}
+
+/// Marcador de parámetro según el dialecto (índice desde 1).
+fn marcador(tipo: &str, indice: usize) -> String {
+    match tipo {
+        "postgresql" => format!("${indice}"),
+        "sqlserver" => format!("@P{indice}"),
+        _ => "?".to_string(),
+    }
+}
+
+/// ¿En PostgreSQL un parámetro de texto encaja tal cual con la
+/// columna, sin castear? (citext es USER-DEFINED pero textual.)
+fn es_texto_postgresql(columna: &ColumnaBd) -> bool {
+    matches!(columna.tipo_base.as_str(),
+             "text" | "character varying" | "character" | "name")
+        || columna.tipo_cast.contains("citext")
+}
+
+/// Condición «columna = parámetro» (o IS NULL) para el WHERE. En
+/// PostgreSQL el texto se castea al tipo de la columna
+/// ($1::numeric, $1::date…), salvo en tipos definidos por el usuario
+/// (enums), donde se compara como texto para que una clave con un
+/// valor fuera del enum no falle al castear.
+fn condicion_igualdad(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
+                      indice: usize) -> String {
+    let q = citar_identificador(tipo, &columna.nombre);
+    match valor {
+        ValorParam::Nulo => format!("{q} IS NULL"),
+        ValorParam::Texto(_) if tipo == "postgresql"
+            && !es_texto_postgresql(columna) => {
+            if columna.tipo_base == "user-defined" {
+                format!("{q}::text = ${indice}")
+            } else {
+                format!("{q} = ${indice}::{}", columna.tipo_cast)
+            }
+        }
+        _ => format!("{q} = {}", marcador(tipo, indice)),
+    }
+}
+
+/// Asignación «columna = parámetro» (o NULL) para el SET. En
+/// PostgreSQL el texto se castea también a los tipos definidos por
+/// el usuario (el enum de destino), porque ahí sí hay que escribir
+/// un valor de ese tipo.
+fn asignacion(tipo: &str, columna: &ColumnaBd, valor: &ValorParam,
+              indice: usize) -> String {
+    let q = citar_identificador(tipo, &columna.nombre);
+    match valor {
+        ValorParam::Nulo => format!("{q} = NULL"),
+        ValorParam::Texto(_) if tipo == "postgresql"
+            && !es_texto_postgresql(columna) => {
+            format!("{q} = ${indice}::{}", columna.tipo_cast)
+        }
+        _ => format!("{q} = {}", marcador(tipo, indice)),
+    }
+}
+
+fn buscar_columna<'a>(columnas: &'a [ColumnaBd], nombre: &str, papel: &str)
+    -> Result<&'a ColumnaBd, String>
+{
+    columnas.iter().find(|c| c.nombre == nombre)
+        .ok_or_else(|| format!("la columna {papel} «{nombre}» no existe en la tabla"))
+}
+
+/// WHERE del filtro de consultar_tabla_bd ("" si no hay filtro) y
+/// sus parámetros en orden de marcador.
+fn preparar_filtro(tipo: &str, columnas: &[ColumnaBd], consulta: &ConsultaTabla)
+    -> Result<(String, Vec<(ColumnaBd, ValorParam)>), String>
+{
+    let Some((nombre, valor)) = &consulta.filtro else {
+        return Ok((String::new(), Vec::new()));
+    };
+    let columna = buscar_columna(columnas, nombre, "de filtro")?;
+    let convertido = convertir_valor(tipo, columna, valor, true)?;
+    let sql = format!(" WHERE {}",
+                      condicion_igualdad(tipo, columna, &convertido, 1));
+    let parametros = if matches!(convertido, ValorParam::Nulo) {
+        Vec::new()
+    } else {
+        vec![(columna.clone(), convertido)]
+    };
+    Ok((sql, parametros))
+}
+
+/// UPDATE de actualizar_fila_bd y sus parámetros en orden de
+/// marcador (primero los del SET, luego los del WHERE). Exige tabla
+/// (no vista), columnas reales, cambios no generados y, si hay clave
+/// primaria, que la clave la incluya entera.
+fn preparar_actualizacion(tipo: &str, tabla: &TablaBd,
+                          columnas: &[ColumnaBd],
+                          actualizacion: &ActualizacionFila)
+    -> Result<(String, Vec<(ColumnaBd, ValorParam)>), String>
+{
+    if tabla.tipo == "vista" {
+        return Err(format!(
+            "«{}» es una vista; actualizar_fila_bd solo actualiza tablas",
+            tabla.nombre));
+    }
+    let primarias: Vec<&str> = columnas.iter()
+        .filter(|c| c.clave_primaria)
+        .map(|c| c.nombre.as_str()).collect();
+    let faltan: Vec<&str> = primarias.iter()
+        .filter(|pk| !actualizacion.clave.iter().any(|(n, _)| n == *pk))
+        .copied().collect();
+    if !faltan.is_empty() {
+        return Err(format!(
+            "la clave debe incluir la clave primaria completa de «{}»; \
+             faltan: {}", tabla.nombre, faltan.join(", ")));
+    }
+    let mut parametros: Vec<(ColumnaBd, ValorParam)> = Vec::new();
+    let mut indice = 0usize;
+    let mut siguiente_indice = |valor: &ValorParam| {
+        if matches!(valor, ValorParam::Nulo) {
+            0 // sin marcador: NULL / IS NULL
+        } else {
+            indice += 1;
+            indice
+        }
+    };
+    let mut asignaciones = Vec::with_capacity(actualizacion.cambios.len());
+    for (nombre, valor) in &actualizacion.cambios {
+        let columna = buscar_columna(columnas, nombre, "de cambios")?;
+        if columna.generada {
+            return Err(format!(
+                "la columna «{nombre}» es generada y no se puede actualizar"));
+        }
+        let convertido = convertir_valor(tipo, columna, valor, true)?;
+        asignaciones.push(asignacion(
+            tipo, columna, &convertido, siguiente_indice(&convertido)));
+        if !matches!(convertido, ValorParam::Nulo) {
+            parametros.push((columna.clone(), convertido));
+        }
+    }
+    let mut condiciones = Vec::with_capacity(actualizacion.clave.len());
+    for (nombre, valor) in &actualizacion.clave {
+        let columna = buscar_columna(columnas, nombre, "de clave")?;
+        let convertido = convertir_valor(tipo, columna, valor, false)?;
+        condiciones.push(condicion_igualdad(
+            tipo, columna, &convertido, siguiente_indice(&convertido)));
+        if !matches!(convertido, ValorParam::Nulo) {
+            parametros.push((columna.clone(), convertido));
+        }
+    }
+    let sql = format!("UPDATE {} SET {} WHERE {}",
+                      nombre_cualificado(tipo, tabla),
+                      asignaciones.join(", "),
+                      condiciones.join(" AND "));
+    Ok((sql, parametros))
+}
+
+/// Parámetro enlazado de MySQL/MariaDB.
+fn parametro_mysql(valor: &ValorParam) -> mysql::Value {
+    match valor {
+        ValorParam::Nulo => mysql::Value::NULL,
+        ValorParam::Bool(b) => mysql::Value::Int(if *b { 1 } else { 0 }),
+        ValorParam::Entero(v) => mysql::Value::Int(*v),
+        ValorParam::EnteroSinSigno(v) => mysql::Value::UInt(*v),
+        ValorParam::Real(v) => mysql::Value::Double(*v),
+        ValorParam::Texto(s) => mysql::Value::Bytes(s.as_bytes().to_vec()),
+        ValorParam::Bytes(b) => mysql::Value::Bytes(b.clone()),
+    }
+}
+
+/// Parámetro enlazado de SQLite.
+fn parametro_sqlite(valor: &ValorParam) -> rusqlite::types::Value {
+    use rusqlite::types::Value as V;
+    match valor {
+        ValorParam::Nulo => V::Null,
+        ValorParam::Bool(b) => V::Integer(if *b { 1 } else { 0 }),
+        ValorParam::Entero(v) => V::Integer(*v),
+        // convertir_valor no produce sin signo fuera de MySQL.
+        ValorParam::EnteroSinSigno(v) => V::Integer(*v as i64),
+        ValorParam::Real(v) => V::Real(*v),
+        ValorParam::Texto(s) => V::Text(s.clone()),
+        ValorParam::Bytes(b) => V::Blob(b.clone()),
+    }
+}
+
+/// Parámetro enlazado de SQL Server (nvarchar para el texto: SQL
+/// Server lo convierte al tipo de la columna al comparar/asignar).
+struct ParametroSqlServer(ValorParam);
+
+impl tiberius::ToSql for ParametroSqlServer {
+    fn to_sql(&self) -> tiberius::ColumnData<'_> {
+        match &self.0 {
+            ValorParam::Nulo => tiberius::ColumnData::String(None),
+            ValorParam::Bool(b) => b.to_sql(),
+            ValorParam::Entero(v) => v.to_sql(),
+            ValorParam::EnteroSinSigno(v) => {
+                tiberius::ColumnData::I64(Some(*v as i64))
+            }
+            ValorParam::Real(v) => v.to_sql(),
+            ValorParam::Texto(s) => s.to_sql(),
+            ValorParam::Bytes(b) => b.to_sql(),
+        }
+    }
+}
+
+/// Parámetro enlazado de PostgreSQL. El tipo Rust debe coincidir con
+/// el que infiere el servidor (smallint->i16, integer->i32…):
+/// convertir_valor + el marcador con cast garantizan la pareja, y
+/// `accepts` admite la unión de tipos que puede llevar.
+#[derive(Debug)]
+enum ParametroPostgresql {
+    Bool(bool),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Texto(String),
+    Bytes(Vec<u8>),
+}
+
+fn parametro_postgresql(columna: &ColumnaBd, valor: &ValorParam)
+    -> Result<ParametroPostgresql, String>
+{
+    let rango = || format!("el valor para «{}» supera el rango de la columna",
+                           columna.nombre);
+    Ok(match valor {
+        ValorParam::Bool(b) => ParametroPostgresql::Bool(*b),
+        ValorParam::Entero(v) => match columna.tipo_base.as_str() {
+            "smallint" => ParametroPostgresql::I16(
+                i16::try_from(*v).map_err(|_| rango())?),
+            "integer" => ParametroPostgresql::I32(
+                i32::try_from(*v).map_err(|_| rango())?),
+            _ => ParametroPostgresql::I64(*v),
+        },
+        ValorParam::EnteroSinSigno(_) => return Err(rango()),
+        ValorParam::Real(v) => {
+            if columna.tipo_base == "real" {
+                ParametroPostgresql::F32(*v as f32)
+            } else {
+                ParametroPostgresql::F64(*v)
+            }
+        }
+        ValorParam::Texto(s) => ParametroPostgresql::Texto(s.clone()),
+        ValorParam::Bytes(b) => ParametroPostgresql::Bytes(b.clone()),
+        ValorParam::Nulo => return Err(
+            "error interno: un nulo no se enlaza como parámetro".into()),
+    })
+}
+
+fn parametros_postgresql(parametros: &[(ColumnaBd, ValorParam)])
+    -> Result<Vec<ParametroPostgresql>, String>
+{
+    parametros.iter()
+        .map(|(columna, valor)| parametro_postgresql(columna, valor))
+        .collect()
+}
+
+fn referencias_postgresql(parametros: &[ParametroPostgresql])
+    -> Vec<&(dyn postgres::types::ToSql + Sync)>
+{
+    parametros.iter()
+        .map(|p| p as &(dyn postgres::types::ToSql + Sync))
+        .collect()
+}
+
+impl postgres::types::ToSql for ParametroPostgresql {
+    fn to_sql(&self, ty: &postgres::types::Type, out: &mut bytes::BytesMut)
+        -> Result<postgres::types::IsNull,
+                  Box<dyn std::error::Error + Sync + Send>>
+    {
+        match self {
+            ParametroPostgresql::Bool(v) => v.to_sql(ty, out),
+            ParametroPostgresql::I16(v) => v.to_sql(ty, out),
+            ParametroPostgresql::I32(v) => v.to_sql(ty, out),
+            ParametroPostgresql::I64(v) => v.to_sql(ty, out),
+            ParametroPostgresql::F32(v) => v.to_sql(ty, out),
+            ParametroPostgresql::F64(v) => v.to_sql(ty, out),
+            ParametroPostgresql::Texto(v) => v.to_sql(ty, out),
+            ParametroPostgresql::Bytes(v) => v.to_sql(ty, out),
+        }
+    }
+
+    fn accepts(ty: &postgres::types::Type) -> bool {
+        use postgres::types::Type;
+        matches!(*ty, Type::BOOL | Type::INT2 | Type::INT4 | Type::INT8
+                 | Type::FLOAT4 | Type::FLOAT8 | Type::BYTEA | Type::TEXT
+                 | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN)
+            || ty.name() == "citext"
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
 /// Expresión SELECT de una columna, normalizada para que el valor
 /// llegue en un tipo conocido: enteros, reales y booleanos como
 /// tales; decimales, fechas y demás como texto sin perder precisión;
@@ -886,13 +1858,15 @@ fn expresion_columna(tipo: &str, columna: &ColumnaBd) -> String {
     }
 }
 
-fn sql_total(tipo: &str, tabla: &TablaBd) -> String {
+fn sql_total(tipo: &str, tabla: &TablaBd, filtro_sql: &str) -> String {
     let conteo = if tipo == "sqlserver" { "COUNT_BIG(*)" } else { "COUNT(*)" };
-    format!("SELECT {conteo} FROM {}", nombre_cualificado(tipo, tabla))
+    format!("SELECT {conteo} FROM {}{filtro_sql}",
+            nombre_cualificado(tipo, tabla))
 }
 
 fn sql_consulta(tipo: &str, tabla: &TablaBd, columnas: &[ColumnaBd],
-                orden_explicito: &Option<String>, consulta: &ConsultaTabla) -> String {
+                orden_explicito: &Option<String>, consulta: &ConsultaTabla,
+                filtro_sql: &str) -> String {
     let expresiones: Vec<String> = columnas.iter()
         .map(|c| expresion_columna(tipo, c)).collect();
     let orden = clausula_orden(tipo, columnas, orden_explicito,
@@ -904,11 +1878,12 @@ fn sql_consulta(tipo: &str, tabla: &TablaBd, columnas: &[ColumnaBd],
         let orden = if orden.is_empty() {
             " ORDER BY (SELECT NULL)".to_string()
         } else { orden };
-        format!("SELECT {} FROM {}{orden} OFFSET {desplazamiento} ROWS \
+        format!("SELECT {} FROM {}{filtro_sql}{orden} OFFSET {desplazamiento} ROWS \
                  FETCH NEXT {POR_PAGINA} ROWS ONLY",
                 expresiones.join(", "), nombre_cualificado(tipo, tabla))
     } else {
-        format!("SELECT {} FROM {}{orden} LIMIT {POR_PAGINA} OFFSET {desplazamiento}",
+        format!("SELECT {} FROM {}{filtro_sql}{orden} \
+                 LIMIT {POR_PAGINA} OFFSET {desplazamiento}",
                 expresiones.join(", "), nombre_cualificado(tipo, tabla))
     }
 }
@@ -1012,27 +1987,110 @@ fn formato_tipo_postgresql(
     }
 }
 
+/// Tipo SQL al que castear un parámetro de texto en PostgreSQL: el
+/// tipo definido por el usuario cualificado con su esquema (enums),
+/// el array tal cual se muestra, o el data_type sin longitud ni
+/// precisión (numeric, timestamp with time zone…).
+fn tipo_cast_postgresql(data_type: &str, udt_schema: &str, udt_name: &str,
+                        tipo_mostrar: &str) -> String {
+    match data_type {
+        "USER-DEFINED" => format!("{}.{}",
+            citar_identificador("postgresql", udt_schema),
+            citar_identificador("postgresql", udt_name)),
+        "ARRAY" => tipo_mostrar.to_string(),
+        _ => data_type.to_string(),
+    }
+}
+
+/// Etiquetas de los tipos enum de PostgreSQL, por (esquema, tipo) y
+/// en su orden de declaración. Con `tabla`, solo los tipos que usa
+/// esa tabla; sin ella, todos los de esquemas no del sistema (para
+/// esquema_bd, con límite).
+fn valores_enum_postgresql(cliente: &mut postgres::Client,
+                           tabla: Option<&TablaBd>)
+    -> Result<std::collections::HashMap<(String, String), Vec<String>>, String>
+{
+    let filas = match tabla {
+        Some(tabla) => cliente.query(
+            "SELECT n.nspname, t.typname, e.enumlabel \
+             FROM pg_type t \
+             JOIN pg_enum e ON e.enumtypid = t.oid \
+             JOIN pg_namespace n ON n.oid = t.typnamespace \
+             WHERE (n.nspname, t.typname) IN ( \
+                 SELECT udt_schema, udt_name \
+                 FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2 \
+                   AND data_type = 'USER-DEFINED') \
+             ORDER BY n.nspname, t.typname, e.enumsortorder",
+            &[&tabla.esquema, &tabla.nombre],
+        ),
+        None => cliente.query(
+            &format!(
+                "SELECT n.nspname, t.typname, e.enumlabel \
+                 FROM pg_type t \
+                 JOIN pg_enum e ON e.enumtypid = t.oid \
+                 JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY n.nspname, t.typname, e.enumsortorder \
+                 LIMIT {}", MAX_VALORES_ENUM + 1),
+            &[],
+        ),
+    }.map_err(|e| error_postgres(&e))?;
+    if tabla.is_none() {
+        comprobar_limite(filas.len(), MAX_VALORES_ENUM, "valores enum")?;
+    }
+    let mut mapa: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for fila in &filas {
+        mapa.entry((fila.get(0), fila.get(1)))
+            .or_default()
+            .push(fila.get(2));
+    }
+    Ok(mapa)
+}
+
 fn catalogo_columnas_postgresql(cliente: &mut postgres::Client, tabla: &TablaBd)
     -> Result<Vec<ColumnaBd>, String>
 {
     let filas = cliente.query(
-        "SELECT column_name, data_type, udt_name, character_maximum_length, \
-                numeric_precision, numeric_scale \
-         FROM information_schema.columns \
-         WHERE table_schema = $1 AND table_name = $2 \
-         ORDER BY ordinal_position",
+        "SELECT c.column_name, c.data_type, c.udt_name, c.udt_schema, \
+                c.character_maximum_length, c.numeric_precision, \
+                c.numeric_scale, c.is_generated, \
+                EXISTS (SELECT 1 \
+                        FROM information_schema.table_constraints tc \
+                        JOIN information_schema.key_column_usage kcu \
+                          ON kcu.constraint_schema = tc.constraint_schema \
+                         AND kcu.constraint_name = tc.constraint_name \
+                         AND kcu.table_schema = tc.table_schema \
+                         AND kcu.table_name = tc.table_name \
+                        WHERE tc.constraint_type = 'PRIMARY KEY' \
+                          AND tc.table_schema = c.table_schema \
+                          AND tc.table_name = c.table_name \
+                          AND kcu.column_name = c.column_name) \
+         FROM information_schema.columns c \
+         WHERE c.table_schema = $1 AND c.table_name = $2 \
+         ORDER BY c.ordinal_position",
         &[&tabla.esquema, &tabla.nombre],
     ).map_err(|e| error_postgres(&e))?;
+    let enums = valores_enum_postgresql(cliente, Some(tabla))?;
     Ok(filas.iter().map(|f| {
         let nombre: String = f.get(0);
         let data_type: String = f.get(1);
         let udt_name: String = f.get(2);
-        let longitud: Option<i32> = f.get(3);
-        let precision: Option<i32> = f.get(4);
-        let escala: Option<i32> = f.get(5);
+        let udt_schema: String = f.get(3);
         let tipo = formato_tipo_postgresql(
-            &data_type, &udt_name, longitud, precision, escala);
-        ColumnaBd { nombre, tipo, tipo_base: data_type.to_lowercase() }
+            &data_type, &udt_name, f.get(4), f.get(5), f.get(6));
+        let mut columna = ColumnaBd::nueva(
+            nombre, tipo.clone(), data_type.to_lowercase());
+        columna.clave_primaria = f.get(8);
+        columna.generada = f.get::<_, String>(7) == "ALWAYS";
+        columna.tipo_cast = tipo_cast_postgresql(
+            &data_type, &udt_schema, &udt_name, &tipo);
+        if data_type == "USER-DEFINED" {
+            columna.valores_enum = enums
+                .get(&(udt_schema, udt_name)).cloned().unwrap_or_default();
+        }
+        columna
     }).collect())
 }
 
@@ -1078,16 +2136,43 @@ fn consultar_postgresql(c: &ConexionBd, consulta: &ConsultaTabla)
         return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
     }
     let orden = validar_orden(&columnas, consulta)?;
-    let total: i64 = cliente.query_one(&sql_total("postgresql", &tabla), &[])
-        .map_err(|e| error_postgres(&e))?.get(0);
+    let (filtro_sql, parametros) =
+        preparar_filtro("postgresql", &columnas, consulta)?;
+    let parametros = parametros_postgresql(&parametros)?;
+    let referencias = referencias_postgresql(&parametros);
+    let total: i64 = cliente.query_one(
+        &sql_total("postgresql", &tabla, &filtro_sql), &referencias[..],
+    ).map_err(|e| error_postgres(&e))?.get(0);
     let filas_sql = cliente.query(
-        &sql_consulta("postgresql", &tabla, &columnas, &orden, consulta), &[],
+        &sql_consulta("postgresql", &tabla, &columnas, &orden, consulta,
+                      &filtro_sql),
+        &referencias[..],
     ).map_err(|e| error_postgres(&e))?;
     let filas = filas_sql.iter().map(|fila| {
         columnas.iter().enumerate()
             .map(|(i, col)| valor_postgresql(fila, i, col)).collect()
     }).collect();
     Ok(ResultadoConsulta { columnas, filas, total: total.max(0) as u64 })
+}
+
+fn actualizar_postgresql(c: &ConexionBd, actualizacion: &ActualizacionFila)
+    -> Result<u64, String>
+{
+    // Única conexión de escritura de PostgreSQL: solo este task.
+    let mut cliente = conectar_postgresql_escritura(c)?;
+    let tablas = catalogo_tablas_postgresql(&mut cliente, None)?;
+    let tabla = resolver_tabla("postgresql", &tablas,
+                               &actualizacion.esquema, &actualizacion.tabla)?;
+    let columnas = catalogo_columnas_postgresql(&mut cliente, &tabla)?;
+    if columnas.is_empty() {
+        return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
+    }
+    let (sql, parametros) =
+        preparar_actualizacion("postgresql", &tabla, &columnas, actualizacion)?;
+    let parametros = parametros_postgresql(&parametros)?;
+    let referencias = referencias_postgresql(&parametros);
+    cliente.execute(&sql, &referencias[..])
+        .map_err(|e| error_postgres(&e))
 }
 
 fn esquema_postgresql(c: &ConexionBd) -> Result<EsquemaBd, String> {
@@ -1101,7 +2186,7 @@ fn esquema_postgresql(c: &ConexionBd) -> Result<EsquemaBd, String> {
     let filas = cliente.query(
         &format!(
             "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, \
-                    c.udt_name, c.character_maximum_length, \
+                    c.udt_name, c.udt_schema, c.character_maximum_length, \
                     c.numeric_precision, c.numeric_scale, c.is_nullable, \
                     EXISTS (SELECT 1 \
                             FROM information_schema.table_constraints tc \
@@ -1124,18 +2209,30 @@ fn esquema_postgresql(c: &ConexionBd) -> Result<EsquemaBd, String> {
              LIMIT {}", MAX_COLUMNAS_ESQUEMA + 1),
         &[],
     ).map_err(|e| error_postgres(&e))?;
+    comprobar_limite(filas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Etiquetas de los tipos enum reales (pg_enum), por
+    // (esquema, tipo): una columna USER-DEFINED de un tipo que no
+    // está en el mapa (dominio, compuesto…) no es enum.
+    let enums = valores_enum_postgresql(&mut cliente, None)?;
     let columnas: Vec<(String, String, ColumnaEsquema)> = filas.iter().map(|f| {
         let data_type: String = f.get(3);
         let udt_name: String = f.get(4);
+        let udt_schema: String = f.get(5);
+        let valores_enum = if data_type == "USER-DEFINED" {
+            enums.get(&(udt_schema, udt_name.clone()))
+                .cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         (f.get(0), f.get(1), ColumnaEsquema {
             nombre: f.get(2),
             tipo: formato_tipo_postgresql(
-                &data_type, &udt_name, f.get(5), f.get(6), f.get(7)),
-            nullable: f.get::<_, String>(8) == "YES",
-            clave_primaria: f.get(9),
+                &data_type, &udt_name, f.get(6), f.get(7), f.get(8)),
+            nullable: f.get::<_, String>(9) == "YES",
+            clave_primaria: f.get(10),
+            valores_enum,
         })
     }).collect();
-    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
     // Claves foráneas desde pg_catalog: conkey/confkey emparejan
     // cada columna de origen con la suya de destino también en las
     // compuestas (information_schema no da ese emparejamiento sin
@@ -1210,15 +2307,22 @@ fn catalogo_columnas_mysql(conn: &mut mysql::Conn, tabla: &TablaBd)
     -> Result<Vec<ColumnaBd>, String>
 {
     use mysql::prelude::Queryable;
-    let filas: Vec<(String, String, String)> = conn.exec(
-        "SELECT column_name, column_type, data_type \
+    let filas: Vec<(String, String, String, String, String)> = conn.exec(
+        "SELECT column_name, column_type, data_type, column_key, extra \
          FROM information_schema.columns \
          WHERE table_schema = DATABASE() AND table_name = ? \
          ORDER BY ordinal_position",
         (tabla.nombre.clone(),),
     ).map_err(|e| format!("MySQL: {e}"))?;
-    Ok(filas.into_iter().map(|(nombre, tipo, data_type)| ColumnaBd {
-        nombre, tipo, tipo_base: data_type.to_lowercase(),
+    Ok(filas.into_iter().map(|(nombre, tipo, data_type, column_key, extra)| {
+        let mut columna = ColumnaBd::nueva(
+            nombre, tipo.clone(), data_type.to_lowercase());
+        columna.clave_primaria = column_key == "PRI";
+        columna.generada = extra.to_uppercase().contains("GENERATED");
+        if columna.tipo_base == "enum" {
+            columna.valores_enum = valores_enum_mysql(&tipo);
+        }
+        columna
     }).collect())
 }
 
@@ -1311,18 +2415,47 @@ fn consultar_mysql(c: &ConexionBd, consulta: &ConsultaTabla)
         return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
     }
     let orden = validar_orden(&columnas, consulta)?;
-    let total: Option<u64> = conn.query_first(sql_total("mysql", &tabla))
-        .map_err(|e| format!("MySQL: {e}"))?;
+    let (filtro_sql, parametros) = preparar_filtro("mysql", &columnas, consulta)?;
+    let parametros: Vec<mysql::Value> = parametros.iter()
+        .map(|(_, valor)| parametro_mysql(valor)).collect();
+    let total: Option<u64> = conn.exec_first(
+        sql_total("mysql", &tabla, &filtro_sql), parametros.clone(),
+    ).map_err(|e| format!("MySQL: {e}"))?;
     // exec (protocolo binario) y no query (protocolo texto): así los
     // enteros, reales y fechas llegan ya tipados y no como texto.
     let filas_sql: Vec<mysql::Row> = conn.exec(
-        sql_consulta("mysql", &tabla, &columnas, &orden, consulta), (),
+        sql_consulta("mysql", &tabla, &columnas, &orden, consulta, &filtro_sql),
+        parametros,
     ).map_err(|e| format!("MySQL: {e}"))?;
     let filas = filas_sql.into_iter().map(|fila| {
         fila.unwrap().into_iter().zip(columnas.iter())
             .map(|(valor, col)| valor_mysql(valor, col)).collect()
     }).collect();
     Ok(ResultadoConsulta { columnas, filas, total: total.unwrap_or(0) })
+}
+
+fn actualizar_mysql(c: &ConexionBd, actualizacion: &ActualizacionFila)
+    -> Result<u64, String>
+{
+    use mysql::prelude::Queryable;
+    exigir_base_datos_mysql(c)?;
+    let mut conn = conectar_mysql(c)?;
+    let tablas = catalogo_tablas_mysql(&mut conn, None)?;
+    let tabla = resolver_tabla("mysql", &tablas,
+                               &actualizacion.esquema, &actualizacion.tabla)?;
+    let columnas = catalogo_columnas_mysql(&mut conn, &tabla)?;
+    if columnas.is_empty() {
+        return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
+    }
+    let (sql, parametros) =
+        preparar_actualizacion("mysql", &tabla, &columnas, actualizacion)?;
+    let parametros: Vec<mysql::Value> = parametros.iter()
+        .map(|(_, valor)| parametro_mysql(valor)).collect();
+    // Ojo: MySQL/MariaDB cuentan filas cambiadas, no encontradas
+    // (escribir el mismo valor cuenta 0), al contrario que el resto.
+    let _: Vec<mysql::Row> = conn.exec(sql, parametros)
+        .map_err(|e| format!("MySQL: {e}"))?;
+    Ok(conn.affected_rows())
 }
 
 fn esquema_mysql(c: &ConexionBd) -> Result<EsquemaBd, String> {
@@ -1349,10 +2482,14 @@ fn esquema_mysql(c: &ConexionBd) -> Result<EsquemaBd, String> {
     ).map_err(|e| format!("MySQL: {e}"))?;
     let columnas: Vec<(String, String, ColumnaEsquema)> = filas.into_iter()
         .map(|(esquema, tabla, nombre, tipo, is_nullable, column_key)| {
+            // column_type de un enum es enum('a','b',…): de ahí
+            // salen los valores; en el resto de tipos, vacío.
+            let valores_enum = valores_enum_mysql(&tipo);
             (esquema, tabla, ColumnaEsquema {
                 nombre, tipo,
                 nullable: is_nullable == "YES",
                 clave_primaria: column_key == "PRI",
+                valores_enum,
             })
         }).collect();
     comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
@@ -1438,6 +2575,40 @@ fn formato_tipo_sqlserver(
     }
 }
 
+/// Valores enum de los CHECK de una tabla de SQL Server, por nombre
+/// de columna en minúsculas. parent_column_id dice a qué columna
+/// pertenece cada restricción de una sola columna; la definición se
+/// parsea (IN o cadena de igualdades) y, si no encaja, la columna
+/// queda sin enum.
+async fn valores_enum_sqlserver(cliente: &mut ClienteSqlServer, tabla: &TablaBd)
+    -> Result<std::collections::HashMap<String, Vec<String>>, String>
+{
+    let filas = consultar_sqlserver(cliente,
+        "SELECT c.name, cc.definition \
+         FROM sys.check_constraints cc \
+         JOIN sys.objects o ON o.object_id = cc.parent_object_id \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         JOIN sys.columns c \
+           ON c.object_id = o.object_id \
+          AND c.column_id = cc.parent_column_id \
+         WHERE s.name = @P1 AND o.name = @P2 \
+           AND cc.parent_column_id <> 0 AND cc.is_disabled = 0",
+        &[&tabla.esquema.as_str(), &tabla.nombre.as_str()],
+    ).await?;
+    let mut mapa: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for fila in &filas {
+        let (Some(columna), Some(definicion)) =
+            (fila.get::<&str, _>(0), fila.get::<&str, _>(1)) else { continue };
+        let valores = valores_enum_check_sqlserver(definicion, columna);
+        if valores.is_empty() { continue; }
+        let clave = columna.to_lowercase();
+        let actual = mapa.remove(&clave).unwrap_or_default();
+        mapa.insert(clave, fusionar_valores_enum(actual, valores));
+    }
+    Ok(mapa)
+}
+
 async fn catalogo_columnas_sqlserver(cliente: &mut ClienteSqlServer, tabla: &TablaBd)
     -> Result<Vec<ColumnaBd>, String>
 {
@@ -1445,16 +2616,27 @@ async fn catalogo_columnas_sqlserver(cliente: &mut ClienteSqlServer, tabla: &Tab
     // usuario) y st el tipo del sistema que hay debajo, que es el
     // que decide la conversión.
     let filas = consultar_sqlserver(cliente,
-        "SELECT c.name, t.name, st.name, c.max_length, c.precision, c.scale \
+        "SELECT c.name, t.name, st.name, c.max_length, c.precision, c.scale, \
+                c.is_computed, \
+                CAST(CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END AS BIT) \
          FROM sys.columns c \
          JOIN sys.objects o ON o.object_id = c.object_id \
          JOIN sys.schemas s ON s.schema_id = o.schema_id \
          JOIN sys.types t ON t.user_type_id = c.user_type_id \
          JOIN sys.types st ON st.user_type_id = c.system_type_id \
+         LEFT JOIN (SELECT ic.object_id, ic.column_id \
+                    FROM sys.indexes i \
+                    JOIN sys.index_columns ic \
+                      ON ic.object_id = i.object_id \
+                     AND ic.index_id = i.index_id \
+                    WHERE i.is_primary_key = 1 \
+                      AND ic.is_included_column = 0) pk \
+           ON pk.object_id = c.object_id AND pk.column_id = c.column_id \
          WHERE s.name = @P1 AND o.name = @P2 \
          ORDER BY c.column_id",
         &[&tabla.esquema.as_str(), &tabla.nombre.as_str()],
     ).await?;
+    let enums = valores_enum_sqlserver(cliente, tabla).await?;
     Ok(filas.iter().filter_map(|f| {
         let nombre = f.get::<&str, _>(0)?.to_string();
         let tipo_declarado = f.get::<&str, _>(1)?.to_string();
@@ -1464,7 +2646,13 @@ async fn catalogo_columnas_sqlserver(cliente: &mut ClienteSqlServer, tabla: &Tab
         let escala: u8 = f.get(5).unwrap_or(0);
         let tipo = formato_tipo_sqlserver(
             &tipo_declarado, &tipo_sistema, max_length, precision, escala);
-        Some(ColumnaBd { nombre, tipo, tipo_base: tipo_sistema.to_lowercase() })
+        let mut columna = ColumnaBd::nueva(
+            nombre, tipo, tipo_sistema.to_lowercase());
+        columna.generada = f.get::<bool, _>(6).unwrap_or(false);
+        columna.clave_primaria = f.get::<bool, _>(7).unwrap_or(false);
+        columna.valores_enum = enums
+            .get(&columna.nombre.to_lowercase()).cloned().unwrap_or_default();
+        Some(columna)
     }).collect())
 }
 
@@ -1588,8 +2776,15 @@ async fn consultar_sqlserver_tabla(c: &ConexionBd, consulta: &ConsultaTabla)
         return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
     }
     let orden = validar_orden(&columnas, consulta)?;
+    let (filtro_sql, parametros) =
+        preparar_filtro("sqlserver", &columnas, consulta)?;
+    let parametros: Vec<ParametroSqlServer> = parametros.into_iter()
+        .map(|(_, valor)| ParametroSqlServer(valor)).collect();
+    let referencias: Vec<&dyn tiberius::ToSql> = parametros.iter()
+        .map(|p| p as &dyn tiberius::ToSql).collect();
     let filas_total = consultar_sqlserver(
-        &mut cliente, &sql_total("sqlserver", &tabla), &[]).await?;
+        &mut cliente, &sql_total("sqlserver", &tabla, &filtro_sql),
+        &referencias).await?;
     let total = filas_total.first()
         .and_then(|f| f.cells().next())
         .map(|(_, dato)| match valor_sqlserver(dato) {
@@ -1597,11 +2792,35 @@ async fn consultar_sqlserver_tabla(c: &ConexionBd, consulta: &ConsultaTabla)
             _ => 0,
         }).unwrap_or(0);
     let filas_sql = consultar_sqlserver(&mut cliente,
-        &sql_consulta("sqlserver", &tabla, &columnas, &orden, consulta), &[]).await?;
+        &sql_consulta("sqlserver", &tabla, &columnas, &orden, consulta,
+                      &filtro_sql),
+        &referencias).await?;
     let filas = filas_sql.iter().map(|fila| {
         fila.cells().map(|(_, dato)| valor_sqlserver(dato)).collect()
     }).collect();
     Ok(ResultadoConsulta { columnas, filas, total })
+}
+
+async fn actualizar_sqlserver(c: &ConexionBd, actualizacion: &ActualizacionFila)
+    -> Result<u64, String>
+{
+    let mut cliente = conectar_sqlserver(c).await?;
+    let tablas = catalogo_tablas_sqlserver(&mut cliente, None).await?;
+    let tabla = resolver_tabla("sqlserver", &tablas,
+                               &actualizacion.esquema, &actualizacion.tabla)?;
+    let columnas = catalogo_columnas_sqlserver(&mut cliente, &tabla).await?;
+    if columnas.is_empty() {
+        return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
+    }
+    let (sql, parametros) =
+        preparar_actualizacion("sqlserver", &tabla, &columnas, actualizacion)?;
+    let parametros: Vec<ParametroSqlServer> = parametros.into_iter()
+        .map(|(_, valor)| ParametroSqlServer(valor)).collect();
+    let referencias: Vec<&dyn tiberius::ToSql> = parametros.iter()
+        .map(|p| p as &dyn tiberius::ToSql).collect();
+    let resultado = cliente.execute(&sql, &referencias).await
+        .map_err(|e| format!("SQL Server: {e}"))?;
+    Ok(resultado.total())
 }
 
 /// Texto obligatorio de una fila de catálogo de SQL Server: si
@@ -1646,14 +2865,54 @@ async fn esquema_sqlserver(c: &ConexionBd) -> Result<EsquemaBd, String> {
             MAX_COLUMNAS_ESQUEMA + 1),
         &[],
     ).await?;
+    comprobar_limite(filas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
+    // Valores enum de los CHECK de una sola columna (IN o cadena de
+    // igualdades en la definición), por (esquema, tabla, columna).
+    let filas_check = consultar_sqlserver(&mut cliente,
+        &format!(
+            "SELECT TOP ({}) s.name, o.name, c.name, cc.definition \
+             FROM sys.check_constraints cc \
+             JOIN sys.objects o ON o.object_id = cc.parent_object_id \
+             JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             JOIN sys.columns c \
+               ON c.object_id = o.object_id \
+              AND c.column_id = cc.parent_column_id \
+             WHERE o.type = 'U' AND o.is_ms_shipped = 0 \
+               AND cc.parent_column_id <> 0 AND cc.is_disabled = 0",
+            MAX_COLUMNAS_ESQUEMA + 1),
+        &[],
+    ).await?;
+    comprobar_limite(filas_check.len(), MAX_COLUMNAS_ESQUEMA,
+                      "restricciones CHECK")?;
+    let mut enums: std::collections::HashMap<(String, String, String),
+                                              Vec<String>> =
+        std::collections::HashMap::new();
+    for f in &filas_check {
+        let (Some(esquema), Some(tabla), Some(columna), Some(definicion)) = (
+            f.get::<&str, _>(0), f.get::<&str, _>(1),
+            f.get::<&str, _>(2), f.get::<&str, _>(3),
+        ) else { continue };
+        let valores = valores_enum_check_sqlserver(definicion, columna);
+        if valores.is_empty() { continue; }
+        let clave = (esquema.to_lowercase(), tabla.to_lowercase(),
+                     columna.to_lowercase());
+        let actual = enums.remove(&clave).unwrap_or_default();
+        enums.insert(clave, fusionar_valores_enum(actual, valores));
+    }
     let mut columnas: Vec<(String, String, ColumnaEsquema)> =
         Vec::with_capacity(filas.len());
     for f in &filas {
+        let esquema = texto_catalogo_sqlserver(f, 0)?;
+        let tabla = texto_catalogo_sqlserver(f, 1)?;
+        let nombre = texto_catalogo_sqlserver(f, 2)?;
+        let valores_enum = enums.get(&(
+            esquema.to_lowercase(), tabla.to_lowercase(),
+            nombre.to_lowercase())).cloned().unwrap_or_default();
         columnas.push((
-            texto_catalogo_sqlserver(f, 0)?,
-            texto_catalogo_sqlserver(f, 1)?,
+            esquema,
+            tabla,
             ColumnaEsquema {
-                nombre: texto_catalogo_sqlserver(f, 2)?,
+                nombre,
                 tipo: formato_tipo_sqlserver(
                     &texto_catalogo_sqlserver(f, 3)?,
                     &texto_catalogo_sqlserver(f, 4)?,
@@ -1662,10 +2921,10 @@ async fn esquema_sqlserver(c: &ConexionBd) -> Result<EsquemaBd, String> {
                     f.get(7).unwrap_or(0)),
                 nullable: f.get::<bool, _>(8).unwrap_or(true),
                 clave_primaria: f.get::<bool, _>(9).unwrap_or(false),
+                valores_enum,
             },
         ));
     }
-    comprobar_limite(columnas.len(), MAX_COLUMNAS_ESQUEMA, "columnas")?;
     // Claves foráneas: sys.foreign_key_columns da una fila por par
     // de columnas, en orden de la restricción (constraint_column_id).
     let filas = consultar_sqlserver(&mut cliente,
@@ -1745,12 +3004,36 @@ fn catalogo_columnas_sqlite(bd: &rusqlite::Connection, tabla: &TablaBd)
     let mut columnas = Vec::new();
     while let Some(fila) = filas.next().map_err(|e| format!("SQLite: {e}"))? {
         let nombre: String = fila.get(1).map_err(|e| format!("SQLite: {e}"))?;
-        let tipo: String = fila.get(2).map_err(|e| format!("SQLite: {e}"))?;
+        let tipo: String = fila.get::<_, Option<String>>(2)
+            .map_err(|e| format!("SQLite: {e}"))?.unwrap_or_default();
+        let pk: i64 = fila.get(5).map_err(|e| format!("SQLite: {e}"))?;
         let oculto: i64 = fila.get(6).map_err(|e| format!("SQLite: {e}"))?;
         if oculto == 1 { continue; }
-        columnas.push(ColumnaBd {
-            nombre, tipo_base: tipo.to_lowercase(), tipo,
-        });
+        let mut columna = ColumnaBd::nueva(
+            nombre, tipo.clone(), tipo.to_lowercase());
+        columna.clave_primaria = pk > 0;
+        columna.generada = oculto >= 2;
+        columnas.push(columna);
+    }
+    drop(filas);
+    drop(stmt);
+    // Valores enum del CHECK(col IN (...)) del CREATE TABLE (las
+    // vistas no tienen).
+    if tabla.tipo == "tabla" {
+        use rusqlite::OptionalExtension;
+        let definicion: Option<Option<String>> = bd.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![tabla.nombre],
+            |f| f.get(0),
+        ).optional().map_err(|e| format!("SQLite: {e}"))?;
+        if let Some(Some(definicion)) = definicion {
+            let enums = valores_enum_check_sqlite(&definicion);
+            for columna in &mut columnas {
+                columna.valores_enum = enums
+                    .get(&columna.nombre.to_lowercase())
+                    .cloned().unwrap_or_default();
+            }
+        }
     }
     Ok(columnas)
 }
@@ -1790,12 +3073,18 @@ fn consultar_sqlite(c: &ConexionBd, consulta: &ConsultaTabla)
         return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
     }
     let orden = validar_orden(&columnas, consulta)?;
-    let total: i64 = bd.query_row(&sql_total("sqlite", &tabla), [],
+    let (filtro_sql, parametros) = preparar_filtro("sqlite", &columnas, consulta)?;
+    let parametros: Vec<rusqlite::types::Value> = parametros.iter()
+        .map(|(_, valor)| parametro_sqlite(valor)).collect();
+    let total: i64 = bd.query_row(
+        &sql_total("sqlite", &tabla, &filtro_sql),
+        rusqlite::params_from_iter(parametros.iter()),
         |f| f.get(0)).map_err(|e| format!("SQLite: {e}"))?;
     let mut stmt = bd.prepare(
-        &sql_consulta("sqlite", &tabla, &columnas, &orden, consulta),
+        &sql_consulta("sqlite", &tabla, &columnas, &orden, consulta, &filtro_sql),
     ).map_err(|e| format!("SQLite: {e}"))?;
-    let mut filas_sql = stmt.query([]).map_err(|e| format!("SQLite: {e}"))?;
+    let mut filas_sql = stmt.query(rusqlite::params_from_iter(parametros.iter()))
+        .map_err(|e| format!("SQLite: {e}"))?;
     let mut filas = Vec::new();
     while let Some(fila) = filas_sql.next().map_err(|e| format!("SQLite: {e}"))? {
         let mut valores = Vec::with_capacity(columnas.len());
@@ -1806,6 +3095,28 @@ fn consultar_sqlite(c: &ConexionBd, consulta: &ConsultaTabla)
         filas.push(valores);
     }
     Ok(ResultadoConsulta { columnas, filas, total: total.max(0) as u64 })
+}
+
+fn actualizar_sqlite(c: &ConexionBd, actualizacion: &ActualizacionFila)
+    -> Result<u64, String>
+{
+    // Única apertura de escritura de SQLite: solo este task.
+    let bd = abrir_sqlite_escritura(c)?;
+    let tablas = catalogo_tablas_sqlite(&bd, None)?;
+    let tabla = resolver_tabla("sqlite", &tablas,
+                               &actualizacion.esquema, &actualizacion.tabla)?;
+    let columnas = catalogo_columnas_sqlite(&bd, &tabla)?;
+    if columnas.is_empty() {
+        return Err(format!("la tabla «{}» no tiene columnas visibles", tabla.nombre));
+    }
+    let (sql, parametros) =
+        preparar_actualizacion("sqlite", &tabla, &columnas, actualizacion)?;
+    let parametros: Vec<rusqlite::types::Value> = parametros.iter()
+        .map(|(_, valor)| parametro_sqlite(valor)).collect();
+    let actualizadas = bd.execute(
+        &sql, rusqlite::params_from_iter(parametros.iter()),
+    ).map_err(|e| format!("SQLite: {e}"))?;
+    Ok(actualizadas as u64)
 }
 
 fn esquema_sqlite(c: &ConexionBd) -> Result<EsquemaBd, String> {
@@ -1870,15 +3181,37 @@ fn esquema_sqlite(c: &ConexionBd) -> Result<EsquemaBd, String> {
             && f.tipo.trim().eq_ignore_ascii_case("INTEGER")
             && pk_por_tabla.get(&f.tabla).map(|pk| pk.len()) == Some(1))
         .map(|f| f.tabla.clone()).collect();
+    // Valores enum del CHECK(col IN (...)) de cada CREATE TABLE.
+    let mut stmt = bd.prepare(
+        "SELECT name, sql FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+    ).map_err(|e| format!("SQLite: {e}"))?;
+    let definiciones = stmt.query_map([], |f| {
+        Ok((f.get::<_, String>(0)?, f.get::<_, Option<String>>(1)?))
+    }).map_err(|e| format!("SQLite: {e}"))?;
+    let mut enums_por_tabla: std::collections::HashMap<
+        String, std::collections::HashMap<String, Vec<String>>> =
+        std::collections::HashMap::new();
+    for definicion in definiciones {
+        let (tabla, sql) = definicion.map_err(|e| format!("SQLite: {e}"))?;
+        if let Some(sql) = sql {
+            enums_por_tabla.insert(tabla, valores_enum_check_sqlite(&sql));
+        }
+    }
+    drop(stmt);
     let columnas: Vec<(String, String, ColumnaEsquema)> = filas_columna
         .into_iter().map(|f| {
             let nullable = !f.notnull
                 && !(f.pk > 0 && alias_rowid.contains(&f.tabla));
+            let valores_enum = enums_por_tabla.get(&f.tabla)
+                .and_then(|enums| enums.get(&f.nombre.to_lowercase()))
+                .cloned().unwrap_or_default();
             (String::new(), f.tabla, ColumnaEsquema {
                 nombre: f.nombre,
                 tipo: f.tipo,
                 nullable,
                 clave_primaria: f.pk > 0,
+                valores_enum,
             })
         }).collect();
     // Claves foráneas sin nombre ni esquema (null en el contrato),
@@ -1930,7 +3263,8 @@ fn esquema_sqlite(c: &ConexionBd) -> Result<EsquemaBd, String> {
     montar_esquema(tablas, columnas, relaciones)
 }
 
-// ---------- Tasks listar_tablas_bd, consultar_tabla_bd y esquema_bd ----------
+// ---------- Tasks listar_tablas_bd, consultar_tabla_bd, esquema_bd
+// ---------- y actualizar_fila_bd ----------
 
 async fn ejecutar_listar_tablas(conexion: ConexionBd) -> Result<Vec<TablaBd>, String> {
     match conexion.tipo.as_str() {
@@ -1976,6 +3310,23 @@ async fn ejecutar_consultar_tabla(conexion: ConexionBd, consulta: ConsultaTabla)
         }).await {
             Ok(r) => r,
             Err(e) => Err(format!("error interno consultando la tabla: {e}")),
+        },
+    }
+}
+
+async fn ejecutar_actualizar_fila(conexion: ConexionBd,
+                                  actualizacion: ActualizacionFila)
+    -> Result<u64, String>
+{
+    match conexion.tipo.as_str() {
+        "sqlserver" => actualizar_sqlserver(&conexion, &actualizacion).await,
+        _ => match tokio::task::spawn_blocking(move || match conexion.tipo.as_str() {
+            "postgresql" => actualizar_postgresql(&conexion, &actualizacion),
+            "mysql" => actualizar_mysql(&conexion, &actualizacion),
+            _ => actualizar_sqlite(&conexion, &actualizacion),
+        }).await {
+            Ok(r) => r,
+            Err(e) => Err(format!("error interno actualizando la fila: {e}")),
         },
     }
 }
@@ -2063,6 +3414,7 @@ pub async fn esquema(conexion: ConexionBd) -> Value {
                         "tipo": c.tipo,
                         "nullable": c.nullable,
                         "clave_primaria": c.clave_primaria,
+                        "valores_enum": c.valores_enum,
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "relaciones": esquema.relaciones.iter().map(|r| json!({
@@ -2084,6 +3436,40 @@ pub async fn esquema(conexion: ConexionBd) -> Value {
             eprintln!("Task esquema_bd ({tipo}): tiempo agotado.");
             respuesta_error_esquema(limpiar_error(
                 "tiempo de espera agotado leyendo el esquema (8 s)".into(),
+                &contrasena))
+        }
+    }
+}
+
+pub fn respuesta_error_actualizar(error: String) -> Value {
+    json!({ "ok": false, "error": error })
+}
+
+/// Task actualizar_fila_bd: UPDATE de la fila identificada por la
+/// clave con los cambios dados, todo parametrizado y validado
+/// contra el catálogo. Es el único task que escribe en la base de
+/// datos del cliente (conexión de escritura solo aquí). Devuelve
+/// cuántas filas se actualizaron; los valores de clave/cambios no
+/// se registran en el log.
+pub async fn actualizar_fila(conexion: ConexionBd,
+                             actualizacion: ActualizacionFila) -> Value {
+    let contrasena = conexion.contrasena.clone();
+    let tipo = conexion.tipo.clone();
+    match tokio::time::timeout(
+        TIMEOUT_TOTAL, ejecutar_actualizar_fila(conexion, actualizacion)).await {
+        Ok(Ok(actualizadas)) => {
+            println!("Task actualizar_fila_bd ({tipo}): \
+                      {actualizadas} filas actualizadas.");
+            json!({ "ok": true, "actualizadas": actualizadas })
+        }
+        Ok(Err(e)) => {
+            eprintln!("Task actualizar_fila_bd ({tipo}): falló la actualización.");
+            respuesta_error_actualizar(limpiar_error(e, &contrasena))
+        }
+        Err(_) => {
+            eprintln!("Task actualizar_fila_bd ({tipo}): tiempo agotado.");
+            respuesta_error_actualizar(limpiar_error(
+                "tiempo de espera agotado actualizando la fila (8 s)".into(),
                 &contrasena))
         }
     }
@@ -2265,7 +3651,9 @@ mod tests {
                     saldo REAL,
                     activo BOOLEAN,
                     datos BLOB,
-                    creado TEXT
+                    creado TEXT,
+                    estado TEXT NOT NULL DEFAULT 'pendiente'
+                        CHECK (estado IN ('pendiente', 'en curso', 'hecho'))
                  );
                  CREATE TABLE otra (id INTEGER);",
             ).unwrap();
@@ -2305,6 +3693,38 @@ mod tests {
         let consulta = consulta_desde_json(&comando).unwrap();
         let conexion = cargar_recurso(local, &comando).unwrap();
         consultar_tabla(conexion, consulta).await
+    }
+
+    async fn actualizar(local: &rusqlite::Connection, comando: Value) -> Value {
+        let actualizacion = actualizacion_desde_json(&comando).unwrap();
+        let conexion = cargar_recurso(local, &comando).unwrap();
+        actualizar_fila(conexion, actualizacion).await
+    }
+
+    /// Base de datos SQLite temporal con el SQL dado y un recurso
+    /// guardado que apunta a ella.
+    fn recurso_sqlite_con_sql(sql: &str)
+        -> (rusqlite::Connection, String, std::path::PathBuf)
+    {
+        let ruta = std::env::temp_dir().join(format!(
+            "farant-test-sql-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::remove_file(&ruta);
+        {
+            let bd = rusqlite::Connection::open(&ruta).unwrap();
+            bd.execute_batch(sql).unwrap();
+        }
+        let local = bd_memoria();
+        let id = "123e4567-e89b-12d3-a456-426614174004".to_string();
+        let r = guardar_recurso(&local, &json!({
+            "recurso_id": id,
+            "conexion": { "tipo": "sqlite", "nombre": "Temporal",
+                          "ruta": ruta.to_string_lossy() }
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+        (local, id, ruta)
     }
 
     #[tokio::test]
@@ -2432,6 +3852,292 @@ mod tests {
         let _ = std::fs::remove_file(&ruta);
     }
 
+    #[tokio::test]
+    async fn consultar_tabla_sqlite_filtro() {
+        let (local, id, ruta) = recurso_sqlite_temporal();
+        // Igualdad por texto: una fila, y el total es el filtrado.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "nombre", "filtro_valor": "persona-010",
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["filas"][0][0], 10);
+        // Booleano sobre columna BOOLEAN: los impares, paginados.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 2,
+            "filtro_columna": "activo", "filtro_valor": true,
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["total"], 125);
+        assert_eq!(r["filas"].as_array().unwrap().len(), 25);
+        assert_eq!(r["filas"][0][0], 201);
+        // Null es IS NULL (solo la fila 3 no tiene nombre).
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "nombre", "filtro_valor": null,
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["filas"][0][0], 3);
+        // Número sobre la clave y enum del CHECK: todas pendientes.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "id", "filtro_valor": 7,
+        })).await;
+        assert_eq!(r["total"], 1, "{r}");
+        assert_eq!(r["filas"][0][6], "pendiente");
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "estado", "filtro_valor": "pendiente",
+        })).await;
+        assert_eq!(r["total"], 250, "{r}");
+        // Valor fuera del enum y columna inexistente: error claro.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "estado", "filtro_valor": "archivado",
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("pendiente"), "{r}");
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "id; DROP TABLE personas", "filtro_valor": 1,
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("no existe"), "{r}");
+        // El valor va parametrizado: la inyección no casa con nada.
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "nombre",
+            "filtro_valor": "persona-001' OR '1'='1",
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["total"], 0);
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[tokio::test]
+    async fn actualizar_fila_sqlite() {
+        let (local, id, ruta) = recurso_sqlite_temporal();
+        // Actualización válida con tipos mezclados y enum del CHECK.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "id": 1 },
+            "cambios": { "nombre": "Ana", "saldo": 99.5,
+                         "activo": false, "estado": "en curso" },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 1 }), "{r}");
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+            "filtro_columna": "id", "filtro_valor": 1,
+        })).await;
+        assert_eq!(r["filas"][0][1], "Ana", "{r}");
+        assert_eq!(r["filas"][0][2], 99.5);
+        assert_eq!(r["filas"][0][3], false);
+        assert_eq!(r["filas"][0][6], "en curso");
+        // Enum fuera de los valores: error y la fila no cambia.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "id": 1 }, "cambios": { "estado": "archivado" },
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("pendiente"), "{r}");
+        // Poner a null y clave que no casa: 0 actualizadas, sin error.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "id": 2 }, "cambios": { "nombre": null },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 1 }), "{r}");
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "id": 9999 }, "cambios": { "nombre": "Nadie" },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 0 }), "{r}");
+        // La clave debe incluir la clave primaria completa.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "nombre": "Ana" }, "cambios": { "saldo": 1 },
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap()
+                .contains("clave primaria completa"), "{r}");
+        // Columnas inexistentes en clave o cambios, y tabla falsa.
+        for comando in [
+            json!({ "recurso_id": id, "tabla": "personas",
+                    "clave": { "id": 1, "no_existe": 1 },
+                    "cambios": { "saldo": 1 } }),
+            json!({ "recurso_id": id, "tabla": "personas",
+                    "clave": { "id": 1 },
+                    "cambios": { "saldo; DROP TABLE personas": 1 } }),
+            json!({ "recurso_id": id, "tabla": "no_existe",
+                    "clave": { "id": 1 }, "cambios": { "saldo": 1 } }),
+        ] {
+            let r = actualizar(&local, comando).await;
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(r["error"].as_str().unwrap().contains("no existe"), "{r}");
+        }
+        // Valor parametrizado: se guarda tal cual, sin ejecutar nada.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "personas",
+            "clave": { "id": 3 },
+            "cambios": { "nombre": "x'; DROP TABLE personas; --" },
+        })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let r = consultar(&local, json!({
+            "recurso_id": id, "tabla": "personas", "pagina": 1,
+        })).await;
+        assert_eq!(r["total"], 250, "{r}");
+        assert_eq!(r["filas"][2][1], "x'; DROP TABLE personas; --");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[tokio::test]
+    async fn actualizar_fila_sqlite_sin_pk_compuesta_y_vista() {
+        let (local, id, ruta) = recurso_sqlite_con_sql(
+            "CREATE TABLE grupos (grupo TEXT, valor INTEGER);
+             INSERT INTO grupos VALUES ('a', 1), ('a', 2), ('b', 3);
+             CREATE TABLE compuesta (
+                a INTEGER, b TEXT, dato TEXT, PRIMARY KEY (a, b));
+             INSERT INTO compuesta VALUES (1, 'x', 'uno'), (1, 'y', 'dos');
+             CREATE VIEW v_grupos AS SELECT grupo, valor FROM grupos;");
+        // Sin clave primaria, la clave puede casar con varias filas.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "grupos",
+            "clave": { "grupo": "a" }, "cambios": { "valor": 10 },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 2 }), "{r}");
+        // Clave primaria compuesta: hacen falta las dos columnas.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "compuesta",
+            "clave": { "a": 1 }, "cambios": { "dato": "nuevo" },
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("faltan: b"), "{r}");
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "compuesta",
+            "clave": { "a": 1, "b": "y" }, "cambios": { "dato": "nuevo" },
+        })).await;
+        assert_eq!(r, json!({ "ok": true, "actualizadas": 1 }), "{r}");
+        // Una vista no se actualiza.
+        let r = actualizar(&local, json!({
+            "recurso_id": id, "tabla": "v_grupos",
+            "clave": { "grupo": "a" }, "cambios": { "valor": 0 },
+        })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("vista"), "{r}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[tokio::test]
+    async fn esquema_sqlite_enum_check() {
+        let (local, id, ruta) = recurso_sqlite_con_sql(
+            "CREATE TABLE pedidos (
+                id INTEGER PRIMARY KEY,
+                estado TEXT NOT NULL DEFAULT 'pendiente'
+                    CHECK (estado IN ('pendiente', 'en curso', 'hecho')),
+                prioridad TEXT CHECK (\"prioridad\" IN ('baja','alta')
+                                      OR prioridad IS NULL),
+                canal TEXT,
+                nota TEXT,
+                CHECK (canal IN ('web', 'tienda')),
+                CHECK (nota NOT IN ('x', 'y'))
+             );");
+        let conexion = cargar_recurso(&local, &json!({ "recurso_id": id })).unwrap();
+        let r = esquema(conexion).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let columnas = r["tablas"][0]["columnas"].as_array().unwrap();
+        let valores = |nombre: &str| columnas.iter()
+            .find(|c| c["nombre"] == nombre).unwrap()["valores_enum"].clone();
+        assert_eq!(valores("estado"),
+                   json!(["pendiente", "en curso", "hecho"]));
+        assert_eq!(valores("prioridad"), json!(["baja", "alta"]));
+        assert_eq!(valores("canal"), json!(["web", "tienda"]));
+        // NOT IN no es un enum y el resto tampoco.
+        assert_eq!(valores("nota"), json!([]));
+        assert_eq!(valores("id"), json!([]));
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn valores_enum_parseo_mysql_y_sqlserver() {
+        assert_eq!(valores_enum_mysql("enum('a','b,c','d''e','f\\'g')"),
+                   ["a", "b,c", "d'e", "f'g"]);
+        assert_eq!(valores_enum_mysql("ENUM('x')"), ["x"]);
+        assert!(valores_enum_mysql("set('a','b')").is_empty());
+        assert!(valores_enum_mysql("varchar(50)").is_empty());
+        assert!(valores_enum_mysql("enum('a',2)").is_empty());
+        // SQL Server: IN con prefijo N y cadena de igualdades.
+        assert_eq!(
+            valores_enum_check_sqlserver(
+                "([estado] IN (N'pendiente',N'hecho'))", "estado"),
+            ["pendiente", "hecho"]);
+        assert_eq!(
+            valores_enum_check_sqlserver(
+                "([estado]='pendiente' OR [estado]='hecho' \
+                  OR [estado] IS NULL)", "Estado"),
+            ["pendiente", "hecho"]);
+        assert!(valores_enum_check_sqlserver(
+            "([importe]>(0))", "importe").is_empty());
+        assert!(valores_enum_check_sqlserver(
+            "([estado]<>'archivado')", "estado").is_empty());
+        // SQLite: varios CHECK se intersectan y el texto entre
+        // comillas no casa como patrón.
+        let mapa = valores_enum_check_sqlite(
+            "CREATE TABLE t (e TEXT CHECK(e IN ('a','b','c')), \
+             CHECK(e IN ('b','c','d')), x TEXT DEFAULT 'CHECK(e IN (''z''))')");
+        assert_eq!(mapa["e"], ["b", "c"]);
+    }
+
+    #[test]
+    fn convertir_valor_segun_columna() {
+        let col = |tipo: &str, base: &str| ColumnaBd::nueva(
+            "c".into(), tipo.into(), base.into());
+        // Booleano de cada motor y sus formas aceptadas.
+        assert!(matches!(convertir_valor(
+            "postgresql", &col("boolean", "boolean"), &json!(true), true),
+            Ok(ValorParam::Bool(true))));
+        assert!(matches!(convertir_valor(
+            "mysql", &col("tinyint(1)", "tinyint"), &json!(0), true),
+            Ok(ValorParam::Bool(false))));
+        assert!(convertir_valor(
+            "sqlserver", &col("bit", "bit"), &json!("quizá"), true).is_err());
+        // Entero, decimal como texto sin perder precisión y real.
+        assert!(matches!(convertir_valor(
+            "postgresql", &col("integer", "integer"), &json!("42"), true),
+            Ok(ValorParam::Entero(42))));
+        assert!(convertir_valor(
+            "postgresql", &col("integer", "integer"), &json!(1.5), true).is_err());
+        match convertir_valor("mysql", &col("decimal(22,2)", "decimal"),
+                              &json!("12345678901234567890.10"), true) {
+            Ok(ValorParam::Texto(s)) => {
+                assert_eq!(s, "12345678901234567890.10")
+            }
+            otro => panic!("decimal debe viajar como texto: {otro:?}"),
+        }
+        assert!(matches!(convertir_valor(
+            "sqlserver", &col("float", "float"), &json!(2), true),
+            Ok(ValorParam::Real(v)) if v == 2.0));
+        // Enum: validado en cambios/filtro, libre en la clave.
+        let mut enum_col = col("estado", "user-defined");
+        enum_col.valores_enum = vec!["a".into(), "b".into()];
+        assert!(convertir_valor("postgresql", &enum_col, &json!("c"), true)
+                .is_err());
+        assert!(convertir_valor("postgresql", &enum_col, &json!("c"), false)
+                .is_ok());
+        // JSON como objeto y blob 0x; objeto en texto, error.
+        assert!(matches!(convertir_valor(
+            "postgresql", &col("jsonb", "jsonb"), &json!({ "x": 1 }), true),
+            Ok(ValorParam::Texto(_))));
+        assert!(matches!(convertir_valor(
+            "sqlite", &col("BLOB", "blob"), &json!("0xdead"), true),
+            Ok(ValorParam::Bytes(b)) if b == [0xde, 0xad]));
+        assert!(convertir_valor(
+            "sqlite", &col("TEXT", "text"), &json!({ "x": 1 }), true).is_err());
+        assert!(matches!(convertir_valor(
+            "sqlite", &col("TEXT", "text"), &Value::Null, true),
+            Ok(ValorParam::Nulo)));
+    }
+
     #[test]
     fn consulta_parametros_invalidos() {
         assert!(consulta_desde_json(&json!({ "tabla": "t", "pagina": 0 })).is_err());
@@ -2446,6 +4152,40 @@ mod tests {
         assert_eq!(c.pagina, 1);
         assert_eq!(c.orden_direccion, "asc");
         assert!(c.orden_columna.is_none());
+        assert!(c.filtro.is_none());
+        // Filtro: columna y valor van juntos; null es IS NULL y un
+        // objeto/array no es un valor de filtro válido.
+        assert!(consulta_desde_json(&json!({
+            "tabla": "t", "filtro_valor": 1 })).is_err());
+        assert!(consulta_desde_json(&json!({
+            "tabla": "t", "filtro_columna": "id" })).is_err());
+        assert!(consulta_desde_json(&json!({
+            "tabla": "t", "filtro_columna": "id",
+            "filtro_valor": { "x": 1 } })).is_err());
+        let c = consulta_desde_json(&json!({
+            "tabla": "t", "filtro_columna": "id", "filtro_valor": null,
+        })).unwrap();
+        assert_eq!(c.filtro, Some(("id".to_string(), Value::Null)));
+    }
+
+    #[test]
+    fn actualizacion_parametros_invalidos() {
+        assert!(actualizacion_desde_json(&json!({
+            "clave": { "id": 1 }, "cambios": { "nombre": "x" } })).is_err());
+        assert!(actualizacion_desde_json(&json!({
+            "tabla": "t", "clave": {}, "cambios": { "nombre": "x" } })).is_err());
+        assert!(actualizacion_desde_json(&json!({
+            "tabla": "t", "clave": { "id": 1 }, "cambios": {} })).is_err());
+        assert!(actualizacion_desde_json(&json!({
+            "tabla": "t", "clave": { "id": 1 } })).is_err());
+        assert!(actualizacion_desde_json(&json!({
+            "tabla": "t", "clave": [1], "cambios": { "nombre": "x" } })).is_err());
+        let a = actualizacion_desde_json(&json!({
+            "tabla": "t", "esquema": "public",
+            "clave": { "id": 1 }, "cambios": { "nombre": null },
+        })).unwrap();
+        assert_eq!(a.clave, vec![("id".to_string(), json!(1))]);
+        assert_eq!(a.cambios, vec![("nombre".to_string(), Value::Null)]);
     }
 
     #[test]
@@ -2486,9 +4226,8 @@ mod tests {
 
     #[test]
     fn valor_mysql_tipos() {
-        let col = |tipo: &str, base: &str| ColumnaBd {
-            nombre: "c".into(), tipo: tipo.into(), tipo_base: base.into(),
-        };
+        let col = |tipo: &str, base: &str| ColumnaBd::nueva(
+            "c".into(), tipo.into(), base.into());
         assert_eq!(valor_mysql(mysql::Value::Int(1), &col("tinyint(1)", "tinyint")),
                    json!(true));
         assert_eq!(valor_mysql(mysql::Value::Int(2), &col("tinyint(1)", "tinyint")),
@@ -2570,26 +4309,26 @@ mod tests {
         // compuestas de tablas rowid) y «b» no.
         assert_eq!(tabla("padre")["columnas"], json!([
             { "nombre": "a", "tipo": "INTEGER", "nullable": true,
-              "clave_primaria": true },
+              "clave_primaria": true, "valores_enum": [] },
             { "nombre": "b", "tipo": "TEXT", "nullable": false,
-              "clave_primaria": true },
+              "clave_primaria": true, "valores_enum": [] },
             { "nombre": "importe", "tipo": "REAL", "nullable": true,
-              "clave_primaria": false },
+              "clave_primaria": false, "valores_enum": [] },
         ]));
         // INTEGER PRIMARY KEY es alias del rowid: no nullable aunque
         // pragma diga notnull = 0.
         assert_eq!(tabla("hijo")["columnas"][0], json!(
             { "nombre": "id", "tipo": "INTEGER", "nullable": false,
-              "clave_primaria": true }));
+              "clave_primaria": true, "valores_enum": [] }));
         assert_eq!(tabla("hijo")["columnas"][1], json!(
             { "nombre": "nombre", "tipo": "TEXT", "nullable": false,
-              "clave_primaria": false }));
+              "clave_primaria": false, "valores_enum": [] }));
         // La vista trae sus columnas, sin clave primaria.
         assert_eq!(tabla("v_hijo")["columnas"], json!([
             { "nombre": "id", "tipo": "INTEGER", "nullable": true,
-              "clave_primaria": false },
+              "clave_primaria": false, "valores_enum": [] },
             { "nombre": "nombre", "tipo": "TEXT", "nullable": true,
-              "clave_primaria": false },
+              "clave_primaria": false, "valores_enum": [] },
         ]));
         // Relaciones: una fila por par, sin nombre ni esquemas; la
         // compuesta implícita se resuelve contra la clave primaria
@@ -2653,7 +4392,7 @@ mod tests {
         };
         let columna = |nombre: String| ColumnaEsquema {
             nombre, tipo: "integer".into(),
-            nullable: true, clave_primaria: false,
+            nullable: true, clave_primaria: false, valores_enum: Vec::new(),
         };
         let relacion = |origen: &str, destino: &str| RelacionBd {
             nombre: Some("fk".into()),
@@ -2789,6 +4528,7 @@ mod tests {
                 assert!(columna["tipo"].is_string(), "{columna}");
                 assert!(columna["nullable"].is_boolean(), "{columna}");
                 assert!(columna["clave_primaria"].is_boolean(), "{columna}");
+                assert!(columna["valores_enum"].is_array(), "{columna}");
             }
         }
         for relacion in r["relaciones"].as_array().unwrap() {
