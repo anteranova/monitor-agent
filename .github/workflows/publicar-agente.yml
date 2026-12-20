@@ -1,0 +1,80 @@
+# Publica el agente Farant en cada push a main: compila Windows (mingw)
+# y Linux con strip, sube ambos ejecutables al EC2 por SSH y ejecuta el
+# script de registro, para que la versión aparezca sola en soporte
+# (tabla agente_versiones, carpeta /opt/monitor/agente/versiones/).
+# La versión se lee de Cargo.toml: subirla ahí es lo que publica una
+# versión nueva; un push sin cambio de versión recompila y re-registra
+# la misma (ON CONFLICT actualiza checksum y tamaño).
+# Secrets necesarios: SSH_PRIVATE_KEY, SSH_USER, SSH_HOST
+
+name: Publicar agente Farant
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publicar-agente
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Leer la versión de Cargo.toml
+        id: version
+        run: |
+          VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Versión a publicar: $VERSION"
+
+      - name: Instalar mingw para Windows
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+
+      - name: Set up Rust (stable, con target Windows)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Compilar para Linux (con strip)
+        run: cargo build --release --config 'profile.release.strip=true'
+
+      - name: Compilar para Windows (mingw, con strip)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --release --target x86_64-pc-windows-gnu --config 'profile.release.strip=true'
+
+      - name: Set up the deploy SSH key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Subir ejecutables y script de registro al servidor
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          scp -o StrictHostKeyChecking=accept-new \
+            target/release/farant-agent \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/tmp/farant-agent-${VERSION}-linux.new"
+          scp -o StrictHostKeyChecking=accept-new \
+            target/x86_64-pc-windows-gnu/release/farant-agent.exe \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/tmp/farant-agent-${VERSION}.exe.new"
+          scp -o StrictHostKeyChecking=accept-new \
+            scripts/subir-version-agente.sh \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/tmp/subir-version-agente.sh"
+
+      - name: Registrar la versión (aparece sola en soporte)
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          ssh -o StrictHostKeyChecking=accept-new \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" \
+            "chmod +x /tmp/subir-version-agente.sh && \
+             /tmp/subir-version-agente.sh '${VERSION}' linux '/tmp/farant-agent-${VERSION}-linux.new' && \
+             /tmp/subir-version-agente.sh '${VERSION}' windows '/tmp/farant-agent-${VERSION}.exe.new' && \
+             rm -f '/tmp/farant-agent-${VERSION}-linux.new' '/tmp/farant-agent-${VERSION}.exe.new' /tmp/subir-version-agente.sh"
+          echo "Agente ${VERSION} publicado para Linux y Windows"
