@@ -5,6 +5,7 @@
 // respuestas de tasks, y bajan los comandos. Sin polling.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
+mod logs;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -133,6 +134,11 @@ fn crear_tablas(bd: &rusqlite::Connection) {
         CREATE TABLE IF NOT EXISTS alias_local (
             servicio_id TEXT PRIMARY KEY,
             alias TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS logs_local (
+            servicio_id TEXT PRIMARY KEY,
+            ubicacion TEXT NOT NULL DEFAULT '',
+            activo INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS discos_historico (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -572,6 +578,10 @@ struct ServicioMonitorizado {
     exe: String,
     #[serde(default)]
     usuario: String,
+    /// Configuración de log (ubicación y si se lee); vive en
+    /// logs_local y se adjunta al cargar/listar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<logs::LogConfig>,
 }
 
 fn cargar_servicios(bd: &rusqlite::Connection) -> Vec<ServicioMonitorizado> {
@@ -580,8 +590,12 @@ fn cargar_servicios(bd: &rusqlite::Connection) -> Vec<ServicioMonitorizado> {
     };
     let filas = stmt.query_map([], |f| Ok(ServicioMonitorizado {
         id: f.get(0)?, nombre: f.get(1)?, exe: f.get(2)?, usuario: f.get(3)?,
+        log: None,
     }));
-    match filas { Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() }
+    let mut lista: Vec<ServicioMonitorizado> = match filas {
+        Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() };
+    for sv in &mut lista { sv.log = logs::config_de(bd, &sv.id); }
+    lista
 }
 
 fn guardar_servicios(bd: &rusqlite::Connection, servicios: &[ServicioMonitorizado]) {
@@ -607,6 +621,8 @@ struct AplicacionMonitorizada {
     nombre: String,
     #[serde(default)]
     configuracion: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<logs::LogConfig>,
 }
 
 fn cargar_aplicaciones(bd: &rusqlite::Connection) -> Vec<AplicacionMonitorizada> {
@@ -620,21 +636,33 @@ fn cargar_aplicaciones(bd: &rusqlite::Connection) -> Vec<AplicacionMonitorizada>
             id: f.get(0)?, nombre: f.get(1)?,
             configuracion: serde_json::from_str(&configuracion)
                 .unwrap_or(serde_json::Value::Null),
+            log: None,
         })
     });
-    match filas { Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() }
+    let mut lista: Vec<AplicacionMonitorizada> = match filas {
+        Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() };
+    for app in &mut lista { app.log = logs::config_de(bd, &app.id); }
+    lista
 }
 
 fn guardar_servicio(bd: &rusqlite::Connection, sv: &ServicioMonitorizado) -> bool {
-    bd.execute(
+    let ok = bd.execute(
         "INSERT OR REPLACE INTO servicios_monitorizados (id, nombre, exe, usuario) VALUES (?1,?2,?3,?4)",
-        rusqlite::params![sv.id, sv.nombre, sv.exe, sv.usuario]).is_ok()
+        rusqlite::params![sv.id, sv.nombre, sv.exe, sv.usuario]).is_ok();
+    if ok {
+        if let Some(log) = &sv.log { logs::guardar_config(bd, &sv.id, log); }
+    }
+    ok
 }
 
 fn guardar_aplicacion(bd: &rusqlite::Connection, app: &AplicacionMonitorizada) -> bool {
-    bd.execute(
+    let ok = bd.execute(
         "INSERT OR REPLACE INTO aplicaciones_monitorizadas (id, nombre, configuracion) VALUES (?1,?2,?3)",
-        rusqlite::params![app.id, app.nombre, app.configuracion.to_string()]).is_ok()
+        rusqlite::params![app.id, app.nombre, app.configuracion.to_string()]).is_ok();
+    if ok {
+        if let Some(log) = &app.log { logs::guardar_config(bd, &app.id, log); }
+    }
+    ok
 }
 
 /// Id local para cuando el centro manda un monitorizado sin id: la
@@ -761,6 +789,7 @@ fn borrar_monitorizado(bd: &rusqlite::Connection,
             rusqlite::params![servicio_id]).unwrap_or(0);
     let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
         rusqlite::params![servicio_id]);
+    logs::borrar_config(bd, servicio_id);
     let _ = bd.execute("DELETE FROM servicios_historico WHERE servicio_id=?1",
         rusqlite::params![servicio_id]);
     en_memoria || borrados > 0
@@ -774,6 +803,7 @@ fn listar_monitorizados(bd: &rusqlite::Connection,
         "servicios": servicios,
         "aplicaciones": aplicaciones,
         "alias": cargar_alias(bd),
+        "logs": logs::cargar_logs(bd),
     })
 }
 
@@ -2040,6 +2070,113 @@ async fn procesar_comando(cfg: &Config,
                 }
             }
         }
+        Some("set_log_config") => {
+            // Task: guarda la configuración de log SOLO en el SQLite
+            // local y responde para que la API confirme al usuario.
+            if let Some(servicio_id) = comando.get("servicio_id").and_then(|v| v.as_str()) {
+                let config = logs::LogConfig {
+                    ubicacion: comando.get("ubicacion").and_then(|v| v.as_str())
+                        .unwrap_or("").trim().chars().take(1024).collect(),
+                    activo: comando.get("activo").and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+                logs::guardar_config(bd, servicio_id, &config);
+                for sv in servicios.iter_mut().filter(|sv| sv.id == servicio_id) {
+                    sv.log = Some(config.clone());
+                }
+                for app in aplicaciones_guardadas.iter_mut()
+                    .filter(|app| app.id == servicio_id) {
+                    app.log = Some(config.clone());
+                }
+                println!("Configuración de log guardada en el agente para {servicio_id} (activo: {}).",
+                         config.activo);
+                if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                    let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": {"ok": true, "servicio_id": servicio_id,
+                                          "log": config}}));
+                }
+            }
+        }
+        Some("listar_ficheros_log") => {
+            // Task: ficheros que siguen la estructura configurada
+            // (ubicación con *), del más reciente al más antiguo.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let servicio_id = comando.get("servicio_id")
+                    .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let config = logs::config_de(bd, &servicio_id);
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = match config {
+                        Some(c) if c.activo && !c.ubicacion.trim().is_empty() => {
+                            let ubicacion = c.ubicacion.clone();
+                            let patron = ubicacion.contains('*');
+                            match tokio::task::spawn_blocking(move ||
+                                logs::listar_ficheros(&ubicacion)).await {
+                                Ok(Ok(ficheros)) => serde_json::json!({
+                                    "ok": true, "ubicacion": c.ubicacion,
+                                    "patron": patron, "ficheros": ficheros}),
+                                Ok(Err(e)) => serde_json::json!({
+                                    "ok": false, "error": e,
+                                    "ubicacion": c.ubicacion,
+                                    "patron": patron, "ficheros": []}),
+                                Err(_) => serde_json::json!({"ok": false,
+                                    "error": "no se pudo listar el log"}),
+                            }
+                        }
+                        _ => serde_json::json!({"ok": false,
+                            "error": "este servicio no tiene el log activado"}),
+                    };
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
+        Some("subir_log") => {
+            // Task: subir el log por la conexión aparte del enlace
+            // que trae el task (con su task_id), nunca por el canal
+            // persistente. En segundo plano: una subida grande no
+            // frena métricas ni otros tasks.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let servicio_id = comando.get("servicio_id")
+                    .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let elegido = comando.get("fichero")
+                    .and_then(|v| v.as_str()).map(|t| t.to_string());
+                let limite = comando.get("limite_bytes")
+                    .and_then(|v| v.as_u64()).unwrap_or(10 * 1024 * 1024)
+                    .clamp(1024, 512 * 1024 * 1024);
+                let url_subida = comando.get("url_subida")
+                    .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let config = logs::config_de(bd, &servicio_id);
+                let servidor = cfg.servidor.clone();
+                let token = cfg.token.clone();
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = async {
+                        let config = config.filter(|c| c.activo
+                            && !c.ubicacion.trim().is_empty())
+                            .ok_or_else(|| "este servicio no tiene el log activado".to_string())?;
+                        let ubicacion = config.ubicacion.clone();
+                        let fichero = tokio::task::spawn_blocking(move ||
+                            logs::resolver_fichero(&ubicacion,
+                                                   elegido.as_deref())).await
+                            .map_err(|_| "no se pudo resolver el fichero de log".to_string())??;
+                        println!("Task subir_log {task_id}: subiendo {} ({} bytes, límite {limite}).",
+                                 fichero.nombre, fichero.tamano);
+                        logs::subir_log(&servidor, &token, &url_subida,
+                                        &fichero, limite).await
+                    }.await;
+                    let resultado = match resultado {
+                        Ok(r) => r,
+                        Err(e) => serde_json::json!({"ok": false, "error": e}),
+                    };
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -2089,7 +2226,9 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         "servicios": datos_servicios,
         // Alias guardados solo en este agente; el centro los muestra
         // en memoria, no los persiste.
-        "alias": cargar_alias(bd)
+        "alias": cargar_alias(bd),
+        // Configuración de logs, igual: solo memoria en el centro.
+        "logs": logs::cargar_logs(bd)
     });
     // Con aplicaciones monitorizadas, cada ciclo viaja la lista
     // completa de procesos y la de servicios del sistema; el backend
@@ -2237,7 +2376,7 @@ mod pruebas_monitorizados {
         -> ServicioMonitorizado {
         ServicioMonitorizado {
             id: id.into(), nombre: nombre.into(),
-            exe: exe.into(), usuario: usuario.into(),
+            exe: exe.into(), usuario: usuario.into(), log: None,
         }
     }
 
@@ -2249,6 +2388,7 @@ mod pruebas_monitorizados {
                 "aplicacion_id": aplicacion_id,
                 "procesos": ["postgres"],
             }),
+            log: None,
         }
     }
 
