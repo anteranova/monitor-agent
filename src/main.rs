@@ -80,6 +80,26 @@ fn abrir_bd() -> rusqlite::Connection {
     // histórico: WAL y espera ante bloqueos para que ninguna pierda
     // datos por la otra.
     let _ = bd.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    crear_tablas(&bd);
+    // El histórico guarda también las credenciales de los recursos
+    // de base de datos: solo el dueño puede leerlo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // También el WAL/SHM: el WAL puede llevar páginas con las
+        // credenciales recién guardadas.
+        for sufijo in ["", "-wal", "-shm"] {
+            let ruta = format!("{}{sufijo}", ruta_bd().display());
+            let _ = std::fs::set_permissions(&ruta,
+                std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    bd
+}
+
+/// Crea las tablas locales si no existen. Separado de abrir_bd para
+/// poder probar la lógica de monitorizados con SQLite en memoria.
+fn crear_tablas(bd: &rusqlite::Connection) {
     bd.execute_batch(
         "CREATE TABLE IF NOT EXISTS metricas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +114,11 @@ fn abrir_bd() -> rusqlite::Connection {
             nombre TEXT NOT NULL,
             exe TEXT NOT NULL DEFAULT '',
             usuario TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS aplicaciones_monitorizadas (
+            id TEXT PRIMARY KEY,
+            nombre TEXT NOT NULL,
+            configuracion TEXT NOT NULL DEFAULT '{}'
         );
         CREATE TABLE IF NOT EXISTS servicios_historico (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,20 +162,6 @@ fn abrir_bd() -> rusqlite::Connection {
             actualizado_en TEXT NOT NULL
         );",
     ).expect("no se pudo crear la tabla de métricas");
-    // El histórico guarda también las credenciales de los recursos
-    // de base de datos: solo el dueño puede leerlo.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // También el WAL/SHM: el WAL puede llevar páginas con las
-        // credenciales recién guardadas.
-        for sufijo in ["", "-wal", "-shm"] {
-            let ruta = format!("{}{sufijo}", ruta_bd().display());
-            let _ = std::fs::set_permissions(&ruta,
-                std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    bd
 }
 
 fn nombre_servicio() -> String {
@@ -583,6 +594,214 @@ fn guardar_servicios(bd: &rusqlite::Connection, servicios: &[ServicioMonitorizad
     println!("Servicios a monitorizar actualizados: {}", servicios.len());
 }
 
+/// Aplicación reconocida a monitorizar. Como los procesos sueltos,
+/// la lista vive SOLO aquí, en el SQLite del agente: el centro la
+/// recibe en cada ciclo para correlacionarla con los procesos y
+/// servicios del sistema, pero no la guarda en su base de datos.
+/// La configuración es el JSON tal cual lo manda el centro (lleva,
+/// entre otras cosas, el aplicacion_id de la aplicación reconocida).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct AplicacionMonitorizada {
+    id: String,
+    #[serde(default)]
+    nombre: String,
+    #[serde(default)]
+    configuracion: serde_json::Value,
+}
+
+fn cargar_aplicaciones(bd: &rusqlite::Connection) -> Vec<AplicacionMonitorizada> {
+    let mut stmt = match bd.prepare(
+        "SELECT id, nombre, configuracion FROM aplicaciones_monitorizadas ORDER BY nombre") {
+        Ok(s) => s, Err(_) => return Vec::new(),
+    };
+    let filas = stmt.query_map([], |f| {
+        let configuracion: String = f.get(2)?;
+        Ok(AplicacionMonitorizada {
+            id: f.get(0)?, nombre: f.get(1)?,
+            configuracion: serde_json::from_str(&configuracion)
+                .unwrap_or(serde_json::Value::Null),
+        })
+    });
+    match filas { Ok(it) => it.filter_map(|r| r.ok()).collect(), Err(_) => Vec::new() }
+}
+
+fn guardar_servicio(bd: &rusqlite::Connection, sv: &ServicioMonitorizado) -> bool {
+    bd.execute(
+        "INSERT OR REPLACE INTO servicios_monitorizados (id, nombre, exe, usuario) VALUES (?1,?2,?3,?4)",
+        rusqlite::params![sv.id, sv.nombre, sv.exe, sv.usuario]).is_ok()
+}
+
+fn guardar_aplicacion(bd: &rusqlite::Connection, app: &AplicacionMonitorizada) -> bool {
+    bd.execute(
+        "INSERT OR REPLACE INTO aplicaciones_monitorizadas (id, nombre, configuracion) VALUES (?1,?2,?3)",
+        rusqlite::params![app.id, app.nombre, app.configuracion.to_string()]).is_ok()
+}
+
+/// Id local para cuando el centro manda un monitorizado sin id: la
+/// identidad la pone el agente, que es donde vive la lista.
+fn generar_id_local() -> String {
+    static CONTADOR: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let n = CONTADOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("local-{nanos:x}-{}-{n}", std::process::id())
+}
+
+/// Clave de deduplicación de una aplicación: el aplicacion_id de su
+/// configuración, sin distinguir mayúsculas. Sin aplicacion_id no
+/// hay clave y solo deduplica el propio id.
+fn clave_aplicacion(app: &AplicacionMonitorizada) -> Option<String> {
+    match app.configuracion.get("aplicacion_id") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() =>
+            Some(s.trim().to_lowercase()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Añade procesos y aplicaciones a la lista local, deduplicando:
+/// procesos por nombre+exe+usuario sin distinguir mayúsculas y
+/// aplicaciones por configuracion.aplicacion_id (y, en ambos casos,
+/// por id si ya existía). Guarda en SQLite y actualiza la memoria.
+/// Devuelve (procesos añadidos, aplicaciones añadidas).
+fn anadir_monitorizados(bd: &rusqlite::Connection,
+                        servicios: &mut Vec<ServicioMonitorizado>,
+                        aplicaciones: &mut Vec<AplicacionMonitorizada>,
+                        procesos: Vec<ServicioMonitorizado>,
+                        nuevas: Vec<AplicacionMonitorizada>) -> (usize, usize) {
+    let mut anadidos = 0;
+    for mut sv in procesos {
+        if sv.id.trim().is_empty() { sv.id = generar_id_local(); }
+        let ya_esta = servicios.iter().any(|s| s.id == sv.id
+                || (s.nombre.to_lowercase() == sv.nombre.to_lowercase()
+                    && s.exe.to_lowercase() == sv.exe.to_lowercase()
+                    && s.usuario.to_lowercase() == sv.usuario.to_lowercase()))
+            || aplicaciones.iter().any(|a| a.id == sv.id);
+        if ya_esta { continue; }
+        if guardar_servicio(bd, &sv) {
+            servicios.push(sv);
+            anadidos += 1;
+        }
+    }
+    let mut anadidas = 0;
+    for mut app in nuevas {
+        if app.id.trim().is_empty() { app.id = generar_id_local(); }
+        if app.configuracion.is_null() {
+            app.configuracion = serde_json::json!({});
+        }
+        let clave = clave_aplicacion(&app);
+        let ya_esta = aplicaciones.iter().any(|a| a.id == app.id
+                || (clave.is_some() && clave_aplicacion(a) == clave))
+            || servicios.iter().any(|s| s.id == app.id);
+        if ya_esta { continue; }
+        if guardar_aplicacion(bd, &app) {
+            aplicaciones.push(app);
+            anadidas += 1;
+        }
+    }
+    if anadidos > 0 || anadidas > 0 {
+        println!("Monitorizados añadidos en el agente: {anadidos} procesos, {anadidas} aplicaciones.");
+    }
+    (anadidos, anadidas)
+}
+
+/// Importa procesos y aplicaciones conservando sus ids (migración
+/// desde el centro): upsert por id en SQLite y en memoria, sin
+/// deduplicar por contenido. Devuelve cuántos se han importado.
+fn importar_monitorizados(bd: &rusqlite::Connection,
+                          servicios: &mut Vec<ServicioMonitorizado>,
+                          aplicaciones: &mut Vec<AplicacionMonitorizada>,
+                          procesos: Vec<ServicioMonitorizado>,
+                          nuevas: Vec<AplicacionMonitorizada>) -> usize {
+    let mut importados = 0;
+    for mut sv in procesos {
+        if sv.id.trim().is_empty() { sv.id = generar_id_local(); }
+        if guardar_servicio(bd, &sv) {
+            match servicios.iter_mut().find(|s| s.id == sv.id) {
+                Some(previo) => *previo = sv,
+                None => servicios.push(sv),
+            }
+            importados += 1;
+        }
+    }
+    for mut app in nuevas {
+        if app.id.trim().is_empty() { app.id = generar_id_local(); }
+        if app.configuracion.is_null() {
+            app.configuracion = serde_json::json!({});
+        }
+        if guardar_aplicacion(bd, &app) {
+            match aplicaciones.iter_mut().find(|a| a.id == app.id) {
+                Some(previa) => *previa = app,
+                None => aplicaciones.push(app),
+            }
+            importados += 1;
+        }
+    }
+    if importados > 0 {
+        println!("Monitorizados importados en el agente: {importados}.");
+    }
+    importados
+}
+
+/// Borra un monitorizado (proceso o aplicación) de SQLite y de la
+/// memoria, con su alias e histórico locales. Devuelve si existía.
+fn borrar_monitorizado(bd: &rusqlite::Connection,
+                       servicios: &mut Vec<ServicioMonitorizado>,
+                       aplicaciones: &mut Vec<AplicacionMonitorizada>,
+                       servicio_id: &str) -> bool {
+    let en_memoria = servicios.iter().any(|sv| sv.id == servicio_id)
+        || aplicaciones.iter().any(|app| app.id == servicio_id);
+    servicios.retain(|sv| sv.id != servicio_id);
+    aplicaciones.retain(|app| app.id != servicio_id);
+    let borrados = bd.execute("DELETE FROM servicios_monitorizados WHERE id=?1",
+            rusqlite::params![servicio_id]).unwrap_or(0)
+        + bd.execute("DELETE FROM aplicaciones_monitorizadas WHERE id=?1",
+            rusqlite::params![servicio_id]).unwrap_or(0);
+    let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
+        rusqlite::params![servicio_id]);
+    let _ = bd.execute("DELETE FROM servicios_historico WHERE servicio_id=?1",
+        rusqlite::params![servicio_id]);
+    en_memoria || borrados > 0
+}
+
+/// La lista completa que vive en el agente, con los alias locales.
+fn listar_monitorizados(bd: &rusqlite::Connection,
+                        servicios: &[ServicioMonitorizado],
+                        aplicaciones: &[AplicacionMonitorizada]) -> serde_json::Value {
+    serde_json::json!({
+        "servicios": servicios,
+        "aplicaciones": aplicaciones,
+        "alias": cargar_alias(bd),
+    })
+}
+
+/// Campo de un comando: en la raíz, como el resto de tasks, o
+/// dentro de "parametros" si el centro lo manda anidado.
+fn campo_comando<'a>(comando: &'a serde_json::Value, clave: &str)
+    -> Option<&'a serde_json::Value> {
+    comando.get(clave)
+        .or_else(|| comando.get("parametros").and_then(|p| p.get(clave)))
+}
+
+/// Listas {procesos, aplicaciones} de anadir/importar_monitorizados.
+/// Si una lista viene mal formada no se aplica ninguna de las dos.
+fn listas_monitorizados(comando: &serde_json::Value)
+    -> Result<(Vec<ServicioMonitorizado>, Vec<AplicacionMonitorizada>), String> {
+    let procesos = match campo_comando(comando, "procesos") {
+        Some(lista) => serde_json::from_value::<Vec<ServicioMonitorizado>>(lista.clone())
+            .map_err(|e| format!("procesos no válidos: {e}"))?,
+        None => Vec::new(),
+    };
+    let aplicaciones = match campo_comando(comando, "aplicaciones") {
+        Some(lista) => serde_json::from_value::<Vec<AplicacionMonitorizada>>(lista.clone())
+            .map_err(|e| format!("aplicaciones no válidas: {e}"))?,
+        None => Vec::new(),
+    };
+    Ok((procesos, aplicaciones))
+}
+
 /// Alias de visibilidad de servicios/aplicaciones. Viven SOLO aqui,
 /// en el SQLite del agente: el centro los recibe en cada ciclo para
 /// mostrarlos, pero nunca los guarda en su base de datos.
@@ -615,14 +834,10 @@ fn guardar_alias(bd: &rusqlite::Connection, servicio_id: &str, alias: &str) {
 /// Olvida un servicio/aplicacion: deja de monitorizarlo y borra su
 /// alias e historico locales.
 fn olvidar_servicio(bd: &rusqlite::Connection,
-                    servicios: &mut Vec<ServicioMonitorizado>, servicio_id: &str) {
-    servicios.retain(|sv| sv.id != servicio_id);
-    let _ = bd.execute("DELETE FROM servicios_monitorizados WHERE id=?1",
-        rusqlite::params![servicio_id]);
-    let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
-        rusqlite::params![servicio_id]);
-    let _ = bd.execute("DELETE FROM servicios_historico WHERE servicio_id=?1",
-        rusqlite::params![servicio_id]);
+                    servicios: &mut Vec<ServicioMonitorizado>,
+                    aplicaciones: &mut Vec<AplicacionMonitorizada>,
+                    servicio_id: &str) {
+    borrar_monitorizado(bd, servicios, aplicaciones, servicio_id);
     println!("Servicio {servicio_id} olvidado: ya no se monitoriza.");
 }
 
@@ -865,9 +1080,14 @@ async fn ejecutar_agente() {
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
     let bd = abrir_bd();
     let mut servicios = cargar_servicios(&bd);
-    let mut aplicaciones = aplicaciones_activas(&bd);
-    if !servicios.is_empty() {
-        println!("Recordados {} servicios a monitorizar desde el histórico local.", servicios.len());
+    let mut aplicaciones_guardadas = cargar_aplicaciones(&bd);
+    // Flag legado de antes de que la lista de aplicaciones viviera
+    // en el agente: mientras el centro no migre, sigue activando el
+    // envío de procesos y servicios del sistema en cada ciclo.
+    let mut aplicaciones_legado = aplicaciones_activas(&bd);
+    if !servicios.is_empty() || !aplicaciones_guardadas.is_empty() {
+        println!("Recordados {} servicios y {} aplicaciones a monitorizar desde el histórico local.",
+            servicios.len(), aplicaciones_guardadas.len());
     }
     let mut sistema = System::new_all();
     let usuarios = Users::new_with_refreshed_list();
@@ -881,11 +1101,13 @@ async fn ejecutar_agente() {
         tokio::select! {
             _ = intervalo.tick() => {
                 enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &mut discos,
-                                &mut servicios, &mut aplicaciones).await;
+                                &mut servicios, &aplicaciones_guardadas,
+                                &mut aplicaciones_legado).await;
             }
             Some(comando) = rx_comandos.recv() => {
                 procesar_comando(&cfg, &tx_salida, &bd, &mut sistema, &usuarios, &discos,
-                                 &mut servicios, &mut aplicaciones, &comando).await;
+                                 &mut servicios, &mut aplicaciones_guardadas,
+                                 &mut aplicaciones_legado, &comando).await;
             }
         }
     }
@@ -1433,7 +1655,8 @@ async fn procesar_comando(cfg: &Config,
                           bd: &rusqlite::Connection,
                           sistema: &mut System, usuarios: &Users, _discos: &Disks,
                           servicios: &mut Vec<ServicioMonitorizado>,
-                          aplicaciones: &mut bool,
+                          aplicaciones_guardadas: &mut Vec<AplicacionMonitorizada>,
+                          aplicaciones_legado: &mut bool,
                           comando: &serde_json::Value) {
     match comando.get("tipo").and_then(|t| t.as_str()) {
         Some("list_processes") => {
@@ -1579,16 +1802,73 @@ async fn procesar_comando(cfg: &Config,
                 }
             }
         }
+        Some("listar_monitorizados") => {
+            // Task: la lista de servicios/aplicaciones que vive en
+            // este agente, con los alias locales.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = listar_monitorizados(bd, servicios, aplicaciones_guardadas);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("anadir_monitorizados") => {
+            // Task: añade procesos/aplicaciones a la lista local,
+            // deduplicando contra lo que ya hubiera.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = match listas_monitorizados(comando) {
+                    Ok((procesos, aplicaciones)) => {
+                        let (anadidos, anadidas) = anadir_monitorizados(
+                            bd, servicios, aplicaciones_guardadas, procesos, aplicaciones);
+                        serde_json::json!({"ok": true, "anadidos": anadidos, "anadidas": anadidas})
+                    }
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("importar_monitorizados") => {
+            // Task: migración desde el centro; upsert por id,
+            // conservando los ids que traiga cada monitorizado.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = match listas_monitorizados(comando) {
+                    Ok((procesos, aplicaciones)) => {
+                        let importados = importar_monitorizados(
+                            bd, servicios, aplicaciones_guardadas, procesos, aplicaciones);
+                        serde_json::json!({"ok": true, "importados": importados})
+                    }
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_monitorizado") => {
+            // Task: borra un proceso o aplicación de la lista local,
+            // con su alias e histórico.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = match campo_comando(comando, "servicio_id")
+                    .and_then(|v| v.as_str()) {
+                    Some(servicio_id) => {
+                        let existia = borrar_monitorizado(
+                            bd, servicios, aplicaciones_guardadas, servicio_id);
+                        println!("Monitorizado {servicio_id} borrado del agente (existía: {existia}).");
+                        serde_json::json!({"ok": true, "existia": existia})
+                    }
+                    None => serde_json::json!({"ok": false, "error": "falta servicio_id"}),
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
         Some("olvidar_servicio") => {
             if let Some(servicio_id) = comando.get("servicio_id").and_then(|v| v.as_str()) {
-                olvidar_servicio(bd, servicios, servicio_id);
+                olvidar_servicio(bd, servicios, aplicaciones_guardadas, servicio_id);
             }
         }
         Some("monitorizar_aplicaciones") => {
+            // Flag legado pre-migración: con aplicaciones guardadas
+            // en el agente ya no hace falta, pero se sigue aceptando.
             let activas = comando.get("activas").and_then(|v| v.as_bool()).unwrap_or(false);
-            if activas != *aplicaciones {
+            if activas != *aplicaciones_legado {
                 guardar_aplicaciones_activas(bd, activas);
-                *aplicaciones = activas;
+                *aplicaciones_legado = activas;
             }
         }
         Some("monitorizar_procesos") => {
@@ -1769,7 +2049,8 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
                          bd: &rusqlite::Connection,
                          sistema: &mut System, usuarios: &Users, discos: &mut Disks,
                          servicios: &mut Vec<ServicioMonitorizado>,
-                         aplicaciones: &mut bool) {
+                         aplicaciones_guardadas: &[AplicacionMonitorizada],
+                         aplicaciones_legado: &mut bool) {
     let (cpu, ram, disco, lista_discos) = medir(sistema, discos);
     sistema.refresh_processes(ProcessesToUpdate::All, true);
     let fecha = chrono::Utc::now().to_rfc3339();
@@ -1812,10 +2093,17 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     });
     // Con aplicaciones monitorizadas, cada ciclo viaja la lista
     // completa de procesos y la de servicios del sistema; el backend
-    // hace la correlación y detecta discrepancias entre ambos.
-    if *aplicaciones {
+    // hace la correlación y detecta discrepancias entre ambos. La
+    // lista de aplicaciones vive en este agente: si hay guardadas,
+    // viajan también en cada ciclo. El flag legado sigue activando
+    // el envío mientras el centro no haya migrado la lista aquí.
+    if *aplicaciones_legado || !aplicaciones_guardadas.is_empty() {
         cuerpo["procesos"] = listar_procesos(sistema, usuarios);
         cuerpo["servicios_sistema"] = listar_servicios_sistema();
+        if !aplicaciones_guardadas.is_empty() {
+            cuerpo["aplicaciones_monitorizadas"] =
+                serde_json::json!(aplicaciones_guardadas);
+        }
     }
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
@@ -1932,5 +2220,171 @@ mod pruebas_rutas {
         assert!(unidad.contains(
             "ExecStart=\"/home/usuario/mis cosas/farant-agent-0.7.10\" --servicio"));
         assert!(!unidad.contains("/usr/local/bin"));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_monitorizados {
+    use super::*;
+
+    fn bd_en_memoria() -> rusqlite::Connection {
+        let bd = rusqlite::Connection::open_in_memory().unwrap();
+        crear_tablas(&bd);
+        bd
+    }
+
+    fn proceso(id: &str, nombre: &str, exe: &str, usuario: &str)
+        -> ServicioMonitorizado {
+        ServicioMonitorizado {
+            id: id.into(), nombre: nombre.into(),
+            exe: exe.into(), usuario: usuario.into(),
+        }
+    }
+
+    fn aplicacion(id: &str, nombre: &str, aplicacion_id: &str)
+        -> AplicacionMonitorizada {
+        AplicacionMonitorizada {
+            id: id.into(), nombre: nombre.into(),
+            configuracion: serde_json::json!({
+                "aplicacion_id": aplicacion_id,
+                "procesos": ["postgres"],
+            }),
+        }
+    }
+
+    #[test]
+    fn anadir_deduplica_procesos_y_aplicaciones_y_persiste() {
+        let bd = bd_en_memoria();
+        let (mut servicios, mut aplicaciones) = (Vec::new(), Vec::new());
+        let (anadidos, anadidas) = anadir_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![
+                proceso("p1", "nginx", "/usr/sbin/nginx", "www-data"),
+                // Mismo proceso con otras mayúsculas: duplicado.
+                proceso("p2", "NGINX", "/USR/SBIN/NGINX", "WWW-DATA"),
+                proceso("p3", "nginx", "/usr/sbin/nginx", "root"),
+            ],
+            vec![
+                aplicacion("a1", "PostgreSQL", "postgresql"),
+                // Misma aplicación reconocida con otro id: duplicada.
+                aplicacion("a2", "PostgreSQL otra vez", "PostgreSQL"),
+                aplicacion("a3", "Redis", "redis"),
+            ]);
+        assert_eq!((anadidos, anadidas), (2, 2));
+        assert_eq!(servicios.len(), 2);
+        assert_eq!(aplicaciones.len(), 2);
+
+        // Persistido: al recargar (reinicio del agente) sigue ahí,
+        // con la configuración JSON intacta.
+        assert_eq!(cargar_servicios(&bd).len(), 2);
+        let recargadas = cargar_aplicaciones(&bd);
+        assert_eq!(recargadas.len(), 2);
+        let postgres = recargadas.iter().find(|a| a.id == "a1").unwrap();
+        assert_eq!(postgres.configuracion["aplicacion_id"], "postgresql");
+        assert_eq!(postgres.configuracion["procesos"][0], "postgres");
+
+        // Reañadir lo mismo no añade nada.
+        let (anadidos, anadidas) = anadir_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![proceso("p9", "Nginx", "/usr/sbin/nginx", "www-data")],
+            vec![aplicacion("a9", "PostgreSQL", "postgresql")]);
+        assert_eq!((anadidos, anadidas), (0, 0));
+        assert_eq!(cargar_servicios(&bd).len(), 2);
+        assert_eq!(cargar_aplicaciones(&bd).len(), 2);
+    }
+
+    #[test]
+    fn importar_hace_upsert_por_id_conservando_ids() {
+        let bd = bd_en_memoria();
+        let (mut servicios, mut aplicaciones) = (Vec::new(), Vec::new());
+        let importados = importar_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![proceso("p1", "nginx", "/usr/sbin/nginx", "www-data")],
+            vec![aplicacion("a1", "PostgreSQL", "postgresql")]);
+        assert_eq!(importados, 2);
+
+        // Segunda migración con los mismos ids y datos cambiados:
+        // actualiza en sitio, no duplica.
+        let importados = importar_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![proceso("p1", "nginx-renombrado", "/usr/sbin/nginx", "www-data"),
+                 proceso("p2", "redis-server", "/usr/bin/redis-server", "redis")],
+            vec![aplicacion("a1", "PostgreSQL 16", "postgresql")]);
+        assert_eq!(importados, 3);
+        assert_eq!(servicios.len(), 2);
+        assert_eq!(aplicaciones.len(), 1);
+        assert_eq!(servicios.iter().find(|s| s.id == "p1").unwrap().nombre,
+                   "nginx-renombrado");
+        assert_eq!(aplicaciones[0].nombre, "PostgreSQL 16");
+        assert_eq!(cargar_servicios(&bd).len(), 2);
+        assert_eq!(cargar_aplicaciones(&bd)[0].nombre, "PostgreSQL 16");
+    }
+
+    #[test]
+    fn borrar_quita_proceso_y_aplicacion_con_alias_e_historico() {
+        let bd = bd_en_memoria();
+        let (mut servicios, mut aplicaciones) = (Vec::new(), Vec::new());
+        anadir_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![proceso("p1", "nginx", "/usr/sbin/nginx", "www-data")],
+            vec![aplicacion("a1", "PostgreSQL", "postgresql")]);
+        guardar_alias(&bd, "a1", "La base de datos");
+        bd.execute(
+            "INSERT INTO servicios_historico \
+             (servicio_id, fecha, cpu, ram_mb, instancias, estado) \
+             VALUES ('a1', '2026-12-20T00:00:00Z', 1.0, 10.0, 1, 'activo')",
+            []).unwrap();
+
+        assert!(borrar_monitorizado(&bd, &mut servicios, &mut aplicaciones, "a1"));
+        assert!(aplicaciones.is_empty());
+        assert!(cargar_aplicaciones(&bd).is_empty());
+        assert_eq!(cargar_alias(&bd), serde_json::json!({}));
+        let historico: i64 = bd.query_row(
+            "SELECT count(*) FROM servicios_historico WHERE servicio_id='a1'",
+            [], |f| f.get(0)).unwrap();
+        assert_eq!(historico, 0);
+
+        assert!(borrar_monitorizado(&bd, &mut servicios, &mut aplicaciones, "p1"));
+        assert!(servicios.is_empty());
+        assert!(cargar_servicios(&bd).is_empty());
+
+        // Borrar lo que no existe: existia = false, sin error.
+        assert!(!borrar_monitorizado(&bd, &mut servicios, &mut aplicaciones, "p1"));
+        assert!(!borrar_monitorizado(&bd, &mut servicios, &mut aplicaciones, "no-existe"));
+    }
+
+    #[test]
+    fn olvidar_servicio_tambien_borra_la_aplicacion() {
+        let bd = bd_en_memoria();
+        let (mut servicios, mut aplicaciones) = (Vec::new(), Vec::new());
+        anadir_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![],
+            vec![aplicacion("a1", "PostgreSQL", "postgresql")]);
+        olvidar_servicio(&bd, &mut servicios, &mut aplicaciones, "a1");
+        assert!(aplicaciones.is_empty());
+        assert!(cargar_aplicaciones(&bd).is_empty());
+    }
+
+    #[test]
+    fn listar_devuelve_servicios_aplicaciones_y_alias() {
+        let bd = bd_en_memoria();
+        let (mut servicios, mut aplicaciones) = (Vec::new(), Vec::new());
+        anadir_monitorizados(
+            &bd, &mut servicios, &mut aplicaciones,
+            vec![proceso("p1", "nginx", "/usr/sbin/nginx", "www-data")],
+            vec![aplicacion("a1", "PostgreSQL", "postgresql")]);
+        guardar_alias(&bd, "p1", "El servidor web");
+
+        let lista = listar_monitorizados(&bd, &servicios, &aplicaciones);
+        assert_eq!(lista["servicios"][0]["id"], "p1");
+        assert_eq!(lista["servicios"][0]["nombre"], "nginx");
+        assert_eq!(lista["servicios"][0]["exe"], "/usr/sbin/nginx");
+        assert_eq!(lista["servicios"][0]["usuario"], "www-data");
+        assert_eq!(lista["aplicaciones"][0]["id"], "a1");
+        assert_eq!(lista["aplicaciones"][0]["nombre"], "PostgreSQL");
+        assert_eq!(lista["aplicaciones"][0]["configuracion"]["aplicacion_id"],
+                   "postgresql");
+        assert_eq!(lista["alias"]["p1"], "El servidor web");
     }
 }
