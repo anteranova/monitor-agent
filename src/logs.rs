@@ -15,6 +15,10 @@ pub struct LogConfig {
     pub ubicacion: String,
     #[serde(default)]
     pub activo: bool,
+    /// Solo OpenSSH: monitorizar inicios de sesión (correctos y
+    /// fallidos) en el detalle. Vive aquí, en el agente.
+    #[serde(default)]
+    pub inicios_sesion: bool,
 }
 
 /// Todas las configuraciones de log guardadas, por id de
@@ -22,13 +26,14 @@ pub struct LogConfig {
 pub fn cargar_logs(bd: &rusqlite::Connection) -> serde_json::Value {
     let mut mapa = serde_json::Map::new();
     if let Ok(mut stmt) = bd.prepare(
-        "SELECT servicio_id, ubicacion, activo FROM logs_local") {
+        "SELECT servicio_id, ubicacion, activo, inicios_sesion FROM logs_local") {
         if let Ok(filas) = stmt.query_map([], |f| Ok((
             f.get::<_, String>(0)?, f.get::<_, String>(1)?,
-            f.get::<_, i64>(2)?))) {
+            f.get::<_, i64>(2)?, f.get::<_, i64>(3)?))) {
             for fila in filas.flatten() {
                 mapa.insert(fila.0, serde_json::json!({
-                    "ubicacion": fila.1, "activo": fila.2 != 0 }));
+                    "ubicacion": fila.1, "activo": fila.2 != 0,
+                    "inicios_sesion": fila.3 != 0 }));
             }
         }
     }
@@ -38,10 +43,11 @@ pub fn cargar_logs(bd: &rusqlite::Connection) -> serde_json::Value {
 pub fn config_de(bd: &rusqlite::Connection, servicio_id: &str)
     -> Option<LogConfig> {
     bd.query_row(
-        "SELECT ubicacion, activo FROM logs_local WHERE servicio_id=?1",
+        "SELECT ubicacion, activo, inicios_sesion FROM logs_local WHERE servicio_id=?1",
         rusqlite::params![servicio_id],
         |f| Ok(LogConfig { ubicacion: f.get(0)?,
-                           activo: f.get::<_, i64>(1)? != 0 })).ok()
+                           activo: f.get::<_, i64>(1)? != 0,
+                           inicios_sesion: f.get::<_, i64>(2)? != 0 })).ok()
 }
 
 /// Guarda la configuración; sin ubicación y desactivada, se borra la
@@ -49,15 +55,16 @@ pub fn config_de(bd: &rusqlite::Connection, servicio_id: &str)
 pub fn guardar_config(bd: &rusqlite::Connection, servicio_id: &str,
                       config: &LogConfig) {
     let ubicacion = config.ubicacion.trim();
-    if ubicacion.is_empty() && !config.activo {
+    if ubicacion.is_empty() && !config.activo && !config.inicios_sesion {
         borrar_config(bd, servicio_id);
         return;
     }
     let _ = bd.execute(
-        "INSERT OR REPLACE INTO logs_local (servicio_id, ubicacion, activo) \
-         VALUES (?1,?2,?3)",
+        "INSERT OR REPLACE INTO logs_local (servicio_id, ubicacion, activo, inicios_sesion) \
+         VALUES (?1,?2,?3,?4)",
         rusqlite::params![servicio_id, ubicacion,
-                          if config.activo { 1 } else { 0 }]);
+                          if config.activo { 1 } else { 0 },
+                          if config.inicios_sesion { 1 } else { 0 }]);
 }
 
 pub fn borrar_config(bd: &rusqlite::Connection, servicio_id: &str) {
@@ -955,16 +962,18 @@ mod pruebas {
         let bd = rusqlite::Connection::open_in_memory().unwrap();
         bd.execute_batch(
             "CREATE TABLE logs_local (servicio_id TEXT PRIMARY KEY, \
-             ubicacion TEXT NOT NULL DEFAULT '', activo INTEGER NOT NULL DEFAULT 0)")
+             ubicacion TEXT NOT NULL DEFAULT '', activo INTEGER NOT NULL DEFAULT 0, inicios_sesion INTEGER NOT NULL DEFAULT 0)")
             .unwrap();
         guardar_config(&bd, "s1", &LogConfig {
-            ubicacion: "/var/log/app-*.log".into(), activo: true });
+            ubicacion: "/var/log/app-*.log".into(), activo: true, inicios_sesion: true });
         let config = config_de(&bd, "s1").unwrap();
         assert_eq!(config.ubicacion, "/var/log/app-*.log");
         assert!(config.activo);
         assert_eq!(cargar_logs(&bd)["s1"]["activo"], true);
+        assert_eq!(cargar_logs(&bd)["s1"]["inicios_sesion"], true);
+        assert!(config.inicios_sesion);
         guardar_config(&bd, "s1", &LogConfig {
-            ubicacion: String::new(), activo: false });
+            ubicacion: String::new(), activo: false, inicios_sesion: false });
         assert!(config_de(&bd, "s1").is_none());
     }
 
@@ -972,7 +981,7 @@ mod pruebas {
         let bd = rusqlite::Connection::open_in_memory().unwrap();
         bd.execute_batch(
             "CREATE TABLE logs_local (servicio_id TEXT PRIMARY KEY, \
-             ubicacion TEXT NOT NULL DEFAULT '', activo INTEGER NOT NULL DEFAULT 0);
+             ubicacion TEXT NOT NULL DEFAULT '', activo INTEGER NOT NULL DEFAULT 0, inicios_sesion INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE logs_monitorizados (id TEXT PRIMARY KEY, \
              tipo TEXT NOT NULL DEFAULT 'fichero', ubicacion TEXT NOT NULL DEFAULT '', \
              servicio_id TEXT, nombre_servicio TEXT NOT NULL DEFAULT '', \
@@ -1128,7 +1137,7 @@ mod pruebas {
             "nombre_servicio": "Mi app" }));
         assert_eq!(sin_log["ok"], false);
         guardar_config(&bd, "s1", &LogConfig {
-            ubicacion: ruta.to_string_lossy().to_string(), activo: true });
+            ubicacion: ruta.to_string_lossy().to_string(), activo: true, inicios_sesion: false });
         let monitor = guardar_monitor(&bd, &serde_json::json!({
             "tipo_monitor": "aplicacion", "servicio_id": "s1",
             "nombre_servicio": "Mi app" }));

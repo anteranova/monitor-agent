@@ -1,6 +1,6 @@
 [package]
 name = "farant-agent"
-version = "0.7.17"
+version = "0.7.18"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,9 @@ chrono = "0.4"
 futures-util = "0.3"
 bytes = "1"
 sha2 = "0.10"
+# Leer los rotados .gz del log de autenticación SSH (src/ssh.rs),
+# en Rust puro para compilar igual en Windows (mingw).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Drivers de bases de datos para los tasks de recursos BD (src/bd.rs).
 # Puros en Rust para compilar igual en Linux y Windows (mingw):
 # mysql con compresión en Rust (no zlib del sistema) y tiberius 0.12

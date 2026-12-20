@@ -6,6 +6,7 @@
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
 mod logs;
+mod ssh;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -138,7 +139,8 @@ fn crear_tablas(bd: &rusqlite::Connection) {
         CREATE TABLE IF NOT EXISTS logs_local (
             servicio_id TEXT PRIMARY KEY,
             ubicacion TEXT NOT NULL DEFAULT '',
-            activo INTEGER NOT NULL DEFAULT 0
+            activo INTEGER NOT NULL DEFAULT 0,
+            inicios_sesion INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS logs_monitorizados (
             id TEXT PRIMARY KEY,
@@ -195,6 +197,16 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             actualizado_en TEXT NOT NULL
         );",
     ).expect("no se pudo crear la tabla de métricas");
+    // Columna de inicios de sesión SSH en bases ya creadas.
+    let tiene_columna = bd.prepare("PRAGMA table_info(logs_local)")
+        .and_then(|mut stmt| stmt.query_map([], |f| f.get::<_, String>(1))
+            .map(|filas| filas.flatten().any(|c| c == "inicios_sesion")))
+        .unwrap_or(false);
+    if !tiene_columna {
+        let _ = bd.execute(
+            "ALTER TABLE logs_local ADD COLUMN inicios_sesion INTEGER NOT NULL DEFAULT 0",
+            []);
+    }
 }
 
 fn nombre_servicio() -> String {
@@ -2107,6 +2119,8 @@ async fn procesar_comando(cfg: &Config,
                         .unwrap_or("").trim().chars().take(1024).collect(),
                     activo: comando.get("activo").and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    inicios_sesion: comando.get("inicios_sesion")
+                        .and_then(|v| v.as_bool()).unwrap_or(false),
                 };
                 logs::guardar_config(bd, servicio_id, &config);
                 for sv in servicios.iter_mut().filter(|sv| sv.id == servicio_id) {
@@ -2174,6 +2188,35 @@ async fn procesar_comando(cfg: &Config,
                         }
                         _ => serde_json::json!({"ok": false,
                             "error": "este servicio no tiene el log activado"}),
+                    };
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
+        Some("inicios_sesion_ssh") => {
+            // Task: inicios de sesión SSH de la última semana,
+            // leídos del log de autenticación de este servidor.
+            // Solo si el check está activado en la configuración.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let servicio_id = comando.get("servicio_id")
+                    .and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let config = logs::config_de(bd, &servicio_id);
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = match config {
+                        Some(c) if c.inicios_sesion => {
+                            let ubicacion = c.ubicacion.clone();
+                            tokio::task::spawn_blocking(move ||
+                                ssh::inicios_sesion(&ubicacion)).await
+                                .unwrap_or_else(|_| serde_json::json!({
+                                    "ok": false,
+                                    "error": "no se pudieron leer los inicios de sesión"}))
+                        }
+                        _ => serde_json::json!({"ok": false,
+                            "error": "la monitorización de inicios de sesión no está activada"}),
                     };
                     let _ = salida.send(serde_json::json!({
                         "tipo": "task_respuesta", "task_id": task_id,
