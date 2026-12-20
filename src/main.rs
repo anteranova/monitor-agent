@@ -140,6 +140,33 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             ubicacion TEXT NOT NULL DEFAULT '',
             activo INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS logs_monitorizados (
+            id TEXT PRIMARY KEY,
+            tipo TEXT NOT NULL DEFAULT 'fichero',
+            ubicacion TEXT NOT NULL DEFAULT '',
+            servicio_id TEXT,
+            nombre_servicio TEXT NOT NULL DEFAULT '',
+            creado_en TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS logs_bloques (
+            id TEXT PRIMARY KEY,
+            monitor_id TEXT NOT NULL,
+            nombre TEXT NOT NULL DEFAULT '',
+            texto TEXT NOT NULL DEFAULT '',
+            accion TEXT NOT NULL DEFAULT 'alertar',
+            contador INTEGER NOT NULL DEFAULT 0,
+            ultimo_evento INTEGER NOT NULL DEFAULT 0,
+            ultimo_evento_en TEXT,
+            coincidencias_ultimo INTEGER NOT NULL DEFAULT 0,
+            creado_en TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS logs_posiciones (
+            monitor_id TEXT NOT NULL,
+            ruta TEXT NOT NULL,
+            identidad TEXT NOT NULL DEFAULT '',
+            desplazamiento INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (monitor_id, ruta)
+        );
         CREATE TABLE IF NOT EXISTS discos_historico (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fecha TEXT NOT NULL,
@@ -790,6 +817,7 @@ fn borrar_monitorizado(bd: &rusqlite::Connection,
     let _ = bd.execute("DELETE FROM alias_local WHERE servicio_id=?1",
         rusqlite::params![servicio_id]);
     logs::borrar_config(bd, servicio_id);
+    logs::borrar_monitores_de_servicio(bd, servicio_id);
     let _ = bd.execute("DELETE FROM servicios_historico WHERE servicio_id=?1",
         rusqlite::params![servicio_id]);
     en_memoria || borrados > 0
@@ -2198,6 +2226,44 @@ async fn procesar_comando(cfg: &Config,
                 });
             }
         }
+        Some("listar_logs_monitorizados") => {
+            // Task: monitores de logs con sus bloques y contadores,
+            // todo desde el SQLite local.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::listar_monitores(bd);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("guardar_log_monitorizado") => {
+            // Task: crear/actualizar un monitor (fichero o logs de
+            // una aplicación). La configuración vive solo aquí.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::guardar_monitor(bd, comando);
+                println!("Monitor de logs guardado en el agente (ok: {}).",
+                         resultado["ok"]);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_log_monitorizado") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::borrar_monitor(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("guardar_bloque_log") => {
+            // Task: crear/actualizar un bloque de búsqueda
+            // (alertar / error / acumular) de un monitor.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::guardar_bloque(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_bloque_log") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::borrar_bloque(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
         _ => {}
     }
 }
@@ -2226,6 +2292,11 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         );
     }
     let datos_servicios = medir_servicios(sistema, usuarios, bd, servicios, &fecha);
+    // Monitorización de logs en el mismo ciclo: solo líneas nuevas
+    // por desplazamiento. Se escanea haya conexión o no; los
+    // contadores y el último evento quedan en el SQLite local y
+    // viajan en el siguiente ciclo que conecte.
+    logs::escanear(bd);
     if !conectado.load(std::sync::atomic::Ordering::Relaxed) {
         // Sin conexion no se encolan metricas viejas: al reconectar
         // sube el ciclo siguiente, fresco.
@@ -2251,6 +2322,14 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
         // Configuración de logs, igual: solo memoria en el centro.
         "logs": logs::cargar_logs(bd)
     });
+    // Monitorización de logs: último evento de cada bloque de
+    // alerta/error, bloques de alerta existentes y acumulados.
+    // Nunca líneas de log.
+    let (eventos_log, bloques_alerta_log, acumulados_log) =
+        logs::estado_para_centro(bd);
+    cuerpo["logs_eventos"] = eventos_log;
+    cuerpo["logs_bloques_alerta"] = bloques_alerta_log;
+    cuerpo["acumulados_log"] = acumulados_log;
     // Con aplicaciones monitorizadas, cada ciclo viaja la lista
     // completa de procesos y la de servicios del sistema; el backend
     // hace la correlación y detecta discrepancias entre ambos. La

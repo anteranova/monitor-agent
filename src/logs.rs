@@ -337,6 +337,556 @@ pub async fn subir_log(servidor: &str, token: &str, url_subida: &str,
     }))
 }
 
+// ===== Monitorización de logs =====
+// Además del visor, el agente vigila ficheros de log buscando los
+// textos configurados en «bloques»: cada bloque, al aparecer su
+// texto en una línea nueva, alerta (warning), pone el servidor en
+// error o acumula un contador. Como el resto, la configuración, las
+// posiciones de lectura y los contadores viven SOLO en el SQLite
+// local; al centro solo viaja el evento (bloque, recuento, hora),
+// nunca la línea del log.
+//
+// La lectura es por desplazamiento: de cada fichero se guarda su
+// identidad y hasta dónde se leyó, y en cada ciclo de métricas solo
+// se leen las líneas nuevas. Si el fichero se trunca (tamaño menor
+// que el desplazamiento) o cambia de identidad (rotación), se
+// empieza del principio del nuevo. Al crear el monitor se siembran
+// las posiciones al final de los ficheros que ya existen, para no
+// alertar por el histórico; un fichero que aparece después (el
+// rotado nuevo) se lee desde el principio.
+
+/// Tope de lectura por fichero y ciclo: un log que crece de golpe no
+/// bloquea el canal; lo que sobre se lee en el ciclo siguiente.
+const TOPE_LECTURA_CICLO: u64 = 4 * 1024 * 1024;
+const MAX_MONITORES: i64 = 100;
+const MAX_BLOQUES_POR_MONITOR: i64 = 100;
+
+fn generar_id() -> String {
+    static CONTADOR: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    let n = CONTADOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("log-{nanos:x}-{}-{n}", std::process::id())
+}
+
+fn ahora() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+fn texto_campo(comando: &serde_json::Value, clave: &str, max: usize) -> String {
+    comando.get(clave).and_then(|v| v.as_str()).unwrap_or("")
+        .trim().chars().take(max).collect()
+}
+
+fn error_json(mensaje: &str) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": mensaje})
+}
+
+/// Identidad del fichero para detectar rotación: dispositivo e
+/// inodo en Unix; en Windows, la fecha de creación (un fichero
+/// rotado es un fichero nuevo, con otra creación).
+fn identidad_fichero(ruta: &Path) -> String {
+    let Ok(datos) = std::fs::metadata(ruta) else { return String::new() };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", datos.dev(), datos.ino())
+    }
+    #[cfg(windows)]
+    {
+        datos.created().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| format!("creado:{}", d.as_nanos()))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = datos;
+        String::new()
+    }
+}
+
+struct MonitorLog {
+    id: String,
+    tipo: String,
+    ubicacion: String,
+    servicio_id: Option<String>,
+    nombre_servicio: String,
+}
+
+struct BloqueLog {
+    id: String,
+    monitor_id: String,
+    nombre: String,
+    texto: String,
+    accion: String,
+    contador: i64,
+    ultimo_evento: i64,
+    ultimo_evento_en: Option<String>,
+    coincidencias_ultimo: i64,
+}
+
+fn cargar_monitores(bd: &rusqlite::Connection) -> Vec<MonitorLog> {
+    let mut monitores = Vec::new();
+    if let Ok(mut stmt) = bd.prepare(
+        "SELECT id, tipo, ubicacion, servicio_id, nombre_servicio \
+         FROM logs_monitorizados ORDER BY creado_en, id") {
+        if let Ok(filas) = stmt.query_map([], |f| Ok(MonitorLog {
+            id: f.get(0)?, tipo: f.get(1)?, ubicacion: f.get(2)?,
+            servicio_id: f.get(3)?, nombre_servicio: f.get(4)? })) {
+            monitores.extend(filas.flatten());
+        }
+    }
+    monitores
+}
+
+fn cargar_bloques(bd: &rusqlite::Connection) -> Vec<BloqueLog> {
+    let mut bloques = Vec::new();
+    if let Ok(mut stmt) = bd.prepare(
+        "SELECT id, monitor_id, nombre, texto, accion, contador, \
+         ultimo_evento, ultimo_evento_en, coincidencias_ultimo \
+         FROM logs_bloques ORDER BY creado_en, id") {
+        if let Ok(filas) = stmt.query_map([], |f| Ok(BloqueLog {
+            id: f.get(0)?, monitor_id: f.get(1)?, nombre: f.get(2)?,
+            texto: f.get(3)?, accion: f.get(4)?, contador: f.get(5)?,
+            ultimo_evento: f.get(6)?, ultimo_evento_en: f.get(7)?,
+            coincidencias_ultimo: f.get(8)? })) {
+            bloques.extend(filas.flatten());
+        }
+    }
+    bloques
+}
+
+/// Ubicación efectiva de un monitor: la suya si es un fichero, o la
+/// configurada en el servicio/aplicación si es de aplicación (así,
+/// si se cambia la ubicación del visor, la vigilancia la sigue).
+fn ubicacion_efectiva(bd: &rusqlite::Connection, monitor: &MonitorLog)
+    -> Option<String> {
+    if monitor.tipo == "aplicacion" {
+        let servicio_id = monitor.servicio_id.as_deref()?;
+        let config = config_de(bd, servicio_id)?;
+        if config.activo && !config.ubicacion.trim().is_empty() {
+            Some(config.ubicacion)
+        } else { None }
+    } else if monitor.ubicacion.trim().is_empty() {
+        None
+    } else {
+        Some(monitor.ubicacion.clone())
+    }
+}
+
+/// Lista de monitores con sus bloques, para la interfaz (task).
+pub fn listar_monitores(bd: &rusqlite::Connection) -> serde_json::Value {
+    let bloques = cargar_bloques(bd);
+    let monitores: Vec<serde_json::Value> = cargar_monitores(bd).iter()
+        .map(|m| {
+            let efectiva = ubicacion_efectiva(bd, m);
+            serde_json::json!({
+                "id": m.id, "tipo": m.tipo,
+                "ubicacion": if m.tipo == "aplicacion" {
+                    efectiva.clone().unwrap_or_default()
+                } else { m.ubicacion.clone() },
+                "servicio_id": m.servicio_id,
+                "nombre_servicio": m.nombre_servicio,
+                "disponible": efectiva.is_some(),
+                "bloques": bloques.iter()
+                    .filter(|b| b.monitor_id == m.id)
+                    .map(|b| serde_json::json!({
+                        "id": b.id, "nombre": b.nombre, "texto": b.texto,
+                        "accion": b.accion, "contador": b.contador }))
+                    .collect::<Vec<_>>(),
+            })
+        }).collect();
+    serde_json::json!({"ok": true, "monitores": monitores})
+}
+
+/// Siembra las posiciones al final de los ficheros que ya siguen la
+/// estructura: lo ya escrito no cuenta, solo lo nuevo.
+fn sembrar_posiciones(bd: &rusqlite::Connection, monitor_id: &str,
+                      ubicacion: &str) {
+    let _ = bd.execute("DELETE FROM logs_posiciones WHERE monitor_id=?1",
+        rusqlite::params![monitor_id]);
+    if let Ok(ficheros) = listar_ficheros(ubicacion) {
+        for fichero in ficheros {
+            let _ = bd.execute(
+                "INSERT OR REPLACE INTO logs_posiciones \
+                 (monitor_id, ruta, identidad, desplazamiento) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![monitor_id, fichero.ruta,
+                    identidad_fichero(Path::new(&fichero.ruta)),
+                    fichero.tamano as i64]);
+        }
+    }
+}
+
+fn es_ruta_absoluta(ubicacion: &str) -> bool {
+    let u = ubicacion.trim();
+    u.starts_with('/') || u.starts_with("~/") || u.starts_with("~\\")
+        || (u.len() >= 3 && u.as_bytes()[1] == b':'
+            && (u.as_bytes()[2] == b'\\' || u.as_bytes()[2] == b'/'))
+}
+
+/// Crea o actualiza un monitor (fichero o logs de una aplicación).
+/// Al cambiar la fuente se resiembran las posiciones al final.
+pub fn guardar_monitor(bd: &rusqlite::Connection,
+                       comando: &serde_json::Value) -> serde_json::Value {
+    let id = texto_campo(comando, "id", 128);
+    // «tipo_monitor», no «tipo»: ese es el tipo de task del comando.
+    let tipo = texto_campo(comando, "tipo_monitor", 32);
+    if tipo != "fichero" && tipo != "aplicacion" {
+        return error_json("Elige si monitorizas un fichero o los logs de una aplicación.");
+    }
+    let ubicacion = texto_campo(comando, "ubicacion", 1024);
+    let servicio_id = texto_campo(comando, "servicio_id", 128);
+    let nombre_servicio = texto_campo(comando, "nombre_servicio", 120);
+    if ubicacion.chars().any(|c| c.is_control())
+        || nombre_servicio.chars().any(|c| c.is_control()) {
+        return error_json("La ubicación no es válida.");
+    }
+    let (ubicacion_guardar, servicio_guardar) = if tipo == "fichero" {
+        if ubicacion.is_empty() || !es_ruta_absoluta(&ubicacion) {
+            return error_json("Pon la ruta absoluta del fichero de log.");
+        }
+        (ubicacion.clone(), None)
+    } else {
+        if servicio_id.is_empty() {
+            return error_json("Elige la aplicación o servicio cuyo log quieres monitorizar.");
+        }
+        match config_de(bd, &servicio_id) {
+            Some(c) if c.activo && !c.ubicacion.trim().is_empty() => {}
+            _ => return error_json(
+                "Esa aplicación no tiene un log configurado y activado."),
+        }
+        (String::new(), Some(servicio_id.clone()))
+    };
+    let existente = if id.is_empty() { None } else {
+        cargar_monitores(bd).into_iter().find(|m| m.id == id)
+    };
+    if !id.is_empty() && existente.is_none() {
+        return error_json("Ese monitor de logs ya no existe en el agente.");
+    }
+    if existente.is_none() {
+        let total: i64 = bd.query_row(
+            "SELECT count(*) FROM logs_monitorizados", [],
+            |f| f.get(0)).unwrap_or(0);
+        if total >= MAX_MONITORES {
+            return error_json("Has llegado al máximo de logs monitorizados en este servidor.");
+        }
+    }
+    let monitor_id = if id.is_empty() { generar_id() } else { id };
+    let fuente_cambia = existente.as_ref().map(|m|
+        m.tipo != tipo || m.ubicacion != ubicacion_guardar
+            || m.servicio_id != servicio_guardar).unwrap_or(true);
+    let resultado = bd.execute(
+        "INSERT INTO logs_monitorizados \
+         (id, tipo, ubicacion, servicio_id, nombre_servicio, creado_en) \
+         VALUES (?1,?2,?3,?4,?5,?6) \
+         ON CONFLICT(id) DO UPDATE SET tipo=excluded.tipo, \
+           ubicacion=excluded.ubicacion, servicio_id=excluded.servicio_id, \
+           nombre_servicio=excluded.nombre_servicio",
+        rusqlite::params![monitor_id, tipo, ubicacion_guardar,
+            servicio_guardar, nombre_servicio, ahora()]);
+    if resultado.is_err() {
+        return error_json("No se pudo guardar el monitor de logs en el agente.");
+    }
+    if fuente_cambia {
+        let monitor = MonitorLog {
+            id: monitor_id.clone(), tipo: tipo.clone(),
+            ubicacion: ubicacion_guardar, servicio_id: servicio_guardar,
+            nombre_servicio: nombre_servicio.clone() };
+        if let Some(efectiva) = ubicacion_efectiva(bd, &monitor) {
+            sembrar_posiciones(bd, &monitor_id, &efectiva);
+        } else {
+            let _ = bd.execute(
+                "DELETE FROM logs_posiciones WHERE monitor_id=?1",
+                rusqlite::params![monitor_id]);
+        }
+    }
+    serde_json::json!({"ok": true, "id": monitor_id})
+}
+
+/// Borra un monitor con sus bloques y posiciones.
+pub fn borrar_monitor(bd: &rusqlite::Connection,
+                      comando: &serde_json::Value) -> serde_json::Value {
+    let id = texto_campo(comando, "id", 128);
+    if id.is_empty() { return error_json("Falta el monitor a borrar."); }
+    let _ = bd.execute("DELETE FROM logs_bloques WHERE monitor_id=?1",
+        rusqlite::params![id]);
+    let _ = bd.execute("DELETE FROM logs_posiciones WHERE monitor_id=?1",
+        rusqlite::params![id]);
+    let borrados = bd.execute("DELETE FROM logs_monitorizados WHERE id=?1",
+        rusqlite::params![id]).unwrap_or(0);
+    serde_json::json!({"ok": true, "existia": borrados > 0})
+}
+
+/// Al dejar de monitorizar un servicio/aplicación, su monitor de
+/// logs se va con él.
+pub fn borrar_monitores_de_servicio(bd: &rusqlite::Connection,
+                                    servicio_id: &str) {
+    for monitor in cargar_monitores(bd).iter()
+        .filter(|m| m.servicio_id.as_deref() == Some(servicio_id)) {
+        let _ = bd.execute("DELETE FROM logs_bloques WHERE monitor_id=?1",
+            rusqlite::params![monitor.id]);
+        let _ = bd.execute("DELETE FROM logs_posiciones WHERE monitor_id=?1",
+            rusqlite::params![monitor.id]);
+        let _ = bd.execute("DELETE FROM logs_monitorizados WHERE id=?1",
+            rusqlite::params![monitor.id]);
+    }
+}
+
+/// Crea o actualiza un bloque de búsqueda de un monitor.
+pub fn guardar_bloque(bd: &rusqlite::Connection,
+                      comando: &serde_json::Value) -> serde_json::Value {
+    let monitor_id = texto_campo(comando, "monitor_id", 128);
+    let id = texto_campo(comando, "id", 128);
+    let texto = texto_campo(comando, "texto", 500);
+    let accion = texto_campo(comando, "accion", 32);
+    let mut nombre = texto_campo(comando, "nombre", 80);
+    if !cargar_monitores(bd).iter().any(|m| m.id == monitor_id) {
+        return error_json("Ese monitor de logs ya no existe en el agente.");
+    }
+    if texto.is_empty() || texto.chars().any(|c| c.is_control()) {
+        return error_json("Pon el texto que se busca en el log.");
+    }
+    if !matches!(accion.as_str(), "alertar" | "error" | "acumular") {
+        return error_json("Elige qué significa que aparezca: alertar, error o acumular.");
+    }
+    if nombre.chars().any(|c| c.is_control()) {
+        return error_json("El nombre del bloque no es válido.");
+    }
+    if nombre.is_empty() {
+        if accion == "acumular" {
+            return error_json("Pon un nombre al acumulado: es el que se verá en Estadísticas.");
+        }
+        nombre = texto.chars().take(80).collect();
+    }
+    let existente = if id.is_empty() { None } else {
+        cargar_bloques(bd).into_iter()
+            .find(|b| b.id == id && b.monitor_id == monitor_id)
+    };
+    if !id.is_empty() && existente.is_none() {
+        return error_json("Ese bloque ya no existe en el agente.");
+    }
+    if existente.is_none() {
+        let total: i64 = bd.query_row(
+            "SELECT count(*) FROM logs_bloques WHERE monitor_id=?1",
+            rusqlite::params![monitor_id], |f| f.get(0)).unwrap_or(0);
+        if total >= MAX_BLOQUES_POR_MONITOR {
+            return error_json("Has llegado al máximo de bloques en este log.");
+        }
+    }
+    let bloque_id = if id.is_empty() { generar_id() } else { id };
+    let resultado = bd.execute(
+        "INSERT INTO logs_bloques \
+         (id, monitor_id, nombre, texto, accion, creado_en) \
+         VALUES (?1,?2,?3,?4,?5,?6) \
+         ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre, \
+           texto=excluded.texto, accion=excluded.accion",
+        rusqlite::params![bloque_id, monitor_id, nombre, texto, accion,
+            ahora()]);
+    if resultado.is_err() {
+        return error_json("No se pudo guardar el bloque en el agente.");
+    }
+    serde_json::json!({"ok": true, "id": bloque_id})
+}
+
+pub fn borrar_bloque(bd: &rusqlite::Connection,
+                     comando: &serde_json::Value) -> serde_json::Value {
+    let id = texto_campo(comando, "id", 128);
+    if id.is_empty() { return error_json("Falta el bloque a borrar."); }
+    let borrados = bd.execute("DELETE FROM logs_bloques WHERE id=?1",
+        rusqlite::params![id]).unwrap_or(0);
+    serde_json::json!({"ok": true, "existia": borrados > 0})
+}
+
+/// Lee las líneas nuevas de un fichero desde la posición guardada y
+/// actualiza la posición. Devuelve el texto nuevo completo (solo
+/// líneas terminadas; la parcial final se espera al ciclo siguiente,
+/// salvo que sea enorme y haya que avanzar para no atascarse).
+fn leer_lineas_nuevas(bd: &rusqlite::Connection, monitor_id: &str,
+                      fichero: &FicheroLog) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let ruta = Path::new(&fichero.ruta);
+    let identidad = identidad_fichero(ruta);
+    let guardada: Option<(String, i64)> = bd.query_row(
+        "SELECT identidad, desplazamiento FROM logs_posiciones \
+         WHERE monitor_id=?1 AND ruta=?2",
+        rusqlite::params![monitor_id, fichero.ruta],
+        |f| Ok((f.get(0)?, f.get(1)?))).ok();
+    // Sin posición: fichero nuevo tras la siembra inicial (p. ej. el
+    // rotado que acaba de aparecer): se lee desde el principio.
+    // Identidad distinta o truncado: también desde el principio.
+    let mut desde: u64 = match &guardada {
+        Some((id_guardada, desplazamiento))
+            if (id_guardada.is_empty() || identidad.is_empty()
+                || *id_guardada == identidad)
+                && *desplazamiento >= 0
+                && (*desplazamiento as u64) <= fichero.tamano =>
+            *desplazamiento as u64,
+        _ => 0,
+    };
+    if desde >= fichero.tamano {
+        guardar_posicion(bd, monitor_id, fichero, &identidad,
+                         fichero.tamano);
+        return String::new();
+    }
+    let Ok(mut archivo) = std::fs::File::open(ruta) else {
+        return String::new();
+    };
+    if archivo.seek(SeekFrom::Start(desde)).is_err() {
+        return String::new();
+    }
+    let a_leer = (fichero.tamano - desde).min(TOPE_LECTURA_CICLO);
+    let mut bufer = vec![0u8; a_leer as usize];
+    let leidos = archivo.read(&mut bufer).unwrap_or(0);
+    bufer.truncate(leidos);
+    // Solo líneas completas: si el trozo no acaba en salto y no se
+    // llegó al final del fichero, la última parcial se deja para el
+    // siguiente ciclo (puede estar escribiéndose).
+    let mut utiles = bufer.len();
+    if desde + (leidos as u64) < fichero.tamano
+        || !bufer.ends_with(b"\n") {
+        if let Some(pos) = bufer.iter().rposition(|b| *b == b'\n') {
+            utiles = pos + 1;
+        } else if bufer.len() < 1024 * 1024
+            && desde + (leidos as u64) >= fichero.tamano {
+            // Última línea sin salto al final del fichero: puede
+            // seguir creciendo; se espera a que tenga salto o crezca.
+            utiles = 0;
+        }
+    }
+    desde += utiles as u64;
+    guardar_posicion(bd, monitor_id, fichero, &identidad, desde);
+    String::from_utf8_lossy(&bufer[..utiles]).into_owned()
+}
+
+fn guardar_posicion(bd: &rusqlite::Connection, monitor_id: &str,
+                    fichero: &FicheroLog, identidad: &str,
+                    desplazamiento: u64) {
+    let _ = bd.execute(
+        "INSERT OR REPLACE INTO logs_posiciones \
+         (monitor_id, ruta, identidad, desplazamiento) VALUES (?1,?2,?3,?4)",
+        rusqlite::params![monitor_id, fichero.ruta, identidad,
+            desplazamiento as i64]);
+}
+
+/// Escanea todos los monitores: lee solo líneas nuevas, suma los
+/// acumulados y registra el evento de los bloques de alerta/error.
+/// Se llama en cada ciclo de métricas, haya conexión o no: los
+/// contadores y el último evento quedan en el SQLite y viajan en el
+/// siguiente ciclo que conecte.
+pub fn escanear(bd: &rusqlite::Connection) {
+    let monitores = cargar_monitores(bd);
+    if monitores.is_empty() { return; }
+    let bloques = cargar_bloques(bd);
+    for monitor in &monitores {
+        let bloques_monitor: Vec<&BloqueLog> = bloques.iter()
+            .filter(|b| b.monitor_id == monitor.id).collect();
+        if bloques_monitor.is_empty() { continue; }
+        let Some(ubicacion) = ubicacion_efectiva(bd, monitor) else {
+            continue;
+        };
+        let Ok(ficheros) = listar_ficheros(&ubicacion) else { continue };
+        // Posiciones de ficheros que ya no siguen la estructura
+        // (rotados fuera del patrón): fuera, para no acumular filas.
+        if let Ok(mut stmt) = bd.prepare(
+            "SELECT ruta FROM logs_posiciones WHERE monitor_id=?1") {
+            if let Ok(rutas) = stmt.query_map(
+                rusqlite::params![monitor.id],
+                |f| f.get::<_, String>(0)) {
+                for ruta in rutas.flatten() {
+                    if !ficheros.iter().any(|f| f.ruta == ruta) {
+                        let _ = bd.execute(
+                            "DELETE FROM logs_posiciones \
+                             WHERE monitor_id=?1 AND ruta=?2",
+                            rusqlite::params![monitor.id, ruta]);
+                    }
+                }
+            }
+        }
+        let mut texto_nuevo = String::new();
+        for fichero in &ficheros {
+            texto_nuevo.push_str(&leer_lineas_nuevas(bd, &monitor.id, fichero));
+        }
+        if texto_nuevo.is_empty() { continue; }
+        for bloque in bloques_monitor {
+            let coincidencias = texto_nuevo.lines()
+                .filter(|linea| linea.contains(&bloque.texto)).count() as i64;
+            if coincidencias == 0 { continue; }
+            match bloque.accion.as_str() {
+                "acumular" => {
+                    let _ = bd.execute(
+                        "UPDATE logs_bloques SET contador=contador+?2 \
+                         WHERE id=?1",
+                        rusqlite::params![bloque.id, coincidencias]);
+                }
+                _ => {
+                    let _ = bd.execute(
+                        "UPDATE logs_bloques SET \
+                           ultimo_evento=ultimo_evento+1, \
+                           ultimo_evento_en=?2, coincidencias_ultimo=?3 \
+                         WHERE id=?1",
+                        rusqlite::params![bloque.id, ahora(),
+                            coincidencias]);
+                }
+            }
+        }
+    }
+}
+
+/// Lo que viaja al centro en cada ciclo: el último evento de cada
+/// bloque de alerta/error que ya ha saltado (el centro deduplica por
+/// número de evento y reabre la alerta solo si es uno nuevo), la
+/// lista de bloques de alerta existentes (para que el centro borre
+/// las alertas de bloques eliminados) y los acumulados con su
+/// contador. Ninguna línea de log sale del servidor.
+pub fn estado_para_centro(bd: &rusqlite::Connection)
+    -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+    let monitores = cargar_monitores(bd);
+    let bloques = cargar_bloques(bd);
+    let mut eventos = Vec::new();
+    let mut ids_alerta = Vec::new();
+    let mut acumulados = Vec::new();
+    for bloque in &bloques {
+        match bloque.accion.as_str() {
+            "acumular" => acumulados.push(serde_json::json!({
+                "bloque_id": bloque.id, "nombre": bloque.nombre,
+                "contador": bloque.contador })),
+            "alertar" | "error" => {
+                ids_alerta.push(serde_json::json!(bloque.id));
+                if bloque.ultimo_evento > 0 {
+                    let monitor = monitores.iter()
+                        .find(|m| m.id == bloque.monitor_id);
+                    eventos.push(serde_json::json!({
+                        "bloque_id": bloque.id,
+                        "monitor_id": bloque.monitor_id,
+                        "nombre": bloque.nombre,
+                        "texto": bloque.texto,
+                        "nivel": if bloque.accion == "error" {
+                            "error" } else { "alerta" },
+                        "servicio_id": monitor
+                            .and_then(|m| m.servicio_id.clone()),
+                        "nombre_servicio": monitor
+                            .map(|m| m.nombre_servicio.clone())
+                            .unwrap_or_default(),
+                        "ubicacion": monitor
+                            .and_then(|m| ubicacion_efectiva(bd, m))
+                            .unwrap_or_default(),
+                        "evento": bloque.ultimo_evento,
+                        "coincidencias": bloque.coincidencias_ultimo,
+                        "en": bloque.ultimo_evento_en,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    (serde_json::Value::Array(eventos),
+     serde_json::Value::Array(ids_alerta),
+     serde_json::Value::Array(acumulados))
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -416,5 +966,220 @@ mod pruebas {
         guardar_config(&bd, "s1", &LogConfig {
             ubicacion: String::new(), activo: false });
         assert!(config_de(&bd, "s1").is_none());
+    }
+
+    fn bd_monitorizacion() -> rusqlite::Connection {
+        let bd = rusqlite::Connection::open_in_memory().unwrap();
+        bd.execute_batch(
+            "CREATE TABLE logs_local (servicio_id TEXT PRIMARY KEY, \
+             ubicacion TEXT NOT NULL DEFAULT '', activo INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE logs_monitorizados (id TEXT PRIMARY KEY, \
+             tipo TEXT NOT NULL DEFAULT 'fichero', ubicacion TEXT NOT NULL DEFAULT '', \
+             servicio_id TEXT, nombre_servicio TEXT NOT NULL DEFAULT '', \
+             creado_en TEXT NOT NULL DEFAULT '');
+             CREATE TABLE logs_bloques (id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, \
+             nombre TEXT NOT NULL DEFAULT '', texto TEXT NOT NULL DEFAULT '', \
+             accion TEXT NOT NULL DEFAULT 'alertar', contador INTEGER NOT NULL DEFAULT 0, \
+             ultimo_evento INTEGER NOT NULL DEFAULT 0, ultimo_evento_en TEXT, \
+             coincidencias_ultimo INTEGER NOT NULL DEFAULT 0, \
+             creado_en TEXT NOT NULL DEFAULT '');
+             CREATE TABLE logs_posiciones (monitor_id TEXT NOT NULL, ruta TEXT NOT NULL, \
+             identidad TEXT NOT NULL DEFAULT '', desplazamiento INTEGER NOT NULL DEFAULT 0, \
+             PRIMARY KEY (monitor_id, ruta))")
+            .unwrap();
+        bd
+    }
+
+    fn carpeta_prueba(nombre: &str) -> PathBuf {
+        let carpeta = std::env::temp_dir()
+            .join(format!("farant-prueba-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&carpeta);
+        std::fs::create_dir_all(&carpeta).unwrap();
+        carpeta
+    }
+
+    fn anadir_lineas(ruta: &Path, texto: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true)
+            .open(ruta).unwrap();
+        f.write_all(texto.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn monitoriza_solo_lineas_nuevas_y_acumula() {
+        let carpeta = carpeta_prueba("monitorizar");
+        let ruta = carpeta.join("app.log");
+        // Histórico previo: no debe contar al crear el monitor.
+        std::fs::write(&ruta, "ERROR viejo\nlogin ok\nERROR viejo 2\n").unwrap();
+        let bd = bd_monitorizacion();
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero", "ubicacion": ruta.to_string_lossy() }));
+        assert_eq!(monitor["ok"], true, "{monitor}");
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        for (nombre, texto, accion) in [
+            ("Errores", "ERROR", "error"),
+            ("Avisos", "WARN", "alertar"),
+            ("Logins", "login ok", "acumular"),
+        ] {
+            let bloque = guardar_bloque(&bd, &serde_json::json!({
+                "monitor_id": monitor_id, "nombre": nombre,
+                "texto": texto, "accion": accion }));
+            assert_eq!(bloque["ok"], true, "{bloque}");
+        }
+        escanear(&bd);
+        let (eventos, ids, acumulados) = estado_para_centro(&bd);
+        assert_eq!(eventos.as_array().unwrap().len(), 0);
+        assert_eq!(ids.as_array().unwrap().len(), 2);
+        assert_eq!(acumulados[0]["contador"], 0);
+
+        anadir_lineas(&ruta, "login ok\nWARN algo\nlogin ok\nERROR nuevo\n");
+        escanear(&bd);
+        let (eventos, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(eventos.as_array().unwrap().len(), 2);
+        let error = eventos.as_array().unwrap().iter()
+            .find(|e| e["nivel"] == "error").unwrap();
+        assert_eq!(error["evento"], 1);
+        assert_eq!(error["coincidencias"], 1);
+        assert_eq!(acumulados[0]["nombre"], "Logins");
+        assert_eq!(acumulados[0]["contador"], 2);
+
+        // Sin líneas nuevas no hay evento nuevo ni suma.
+        escanear(&bd);
+        let (eventos, _, acumulados) = estado_para_centro(&bd);
+        assert!(eventos.as_array().unwrap().iter()
+            .all(|e| e["evento"] == 1));
+        assert_eq!(acumulados[0]["contador"], 2);
+
+        // Línea parcial sin salto: se espera a que se complete.
+        anadir_lineas(&ruta, "ERROR parcial");
+        escanear(&bd);
+        let (eventos, _, _) = estado_para_centro(&bd);
+        assert!(eventos.as_array().unwrap().iter()
+            .find(|e| e["nivel"] == "error").unwrap()["evento"] == 1);
+        anadir_lineas(&ruta, " completado\n");
+        escanear(&bd);
+        let (eventos, _, _) = estado_para_centro(&bd);
+        assert!(eventos.as_array().unwrap().iter()
+            .find(|e| e["nivel"] == "error").unwrap()["evento"] == 2);
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn rotacion_y_truncado_se_leyen_desde_el_principio() {
+        let carpeta = carpeta_prueba("rotacion");
+        let ruta = carpeta.join("app.log");
+        std::fs::write(&ruta, "arranque\n").unwrap();
+        let bd = bd_monitorizacion();
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero", "ubicacion": ruta.to_string_lossy() }));
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "nombre": "Errores",
+            "texto": "ERROR", "accion": "acumular" }));
+        // Rotación: el fichero pasa a app.log.1 y nace uno nuevo
+        // con líneas ya escritas antes del siguiente ciclo.
+        std::fs::rename(&ruta, carpeta.join("app.log.1")).unwrap();
+        std::fs::write(&ruta, "ERROR tras rotar\nERROR otro\n").unwrap();
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 2);
+        // Truncado (copytruncate): tamaño menor que el desplazamiento.
+        std::fs::write(&ruta, "ERROR truncado\n").unwrap();
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 3);
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn patron_asterisco_revisa_todos_los_ficheros() {
+        let carpeta = carpeta_prueba("patron");
+        std::fs::write(carpeta.join("app-2026-12-19.log"), "ERROR viejo\n").unwrap();
+        std::fs::write(carpeta.join("app-2026-12-20.log"), "arranque\n").unwrap();
+        let bd = bd_monitorizacion();
+        let patron = format!("{}/app-*.log", carpeta.display());
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero", "ubicacion": patron }));
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "nombre": "Errores",
+            "texto": "ERROR", "accion": "acumular" }));
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 0);
+        // Línea nueva en el rotado antiguo y fichero nuevo del patrón.
+        anadir_lineas(&carpeta.join("app-2026-12-19.log"), "ERROR tardio\n");
+        std::fs::write(carpeta.join("app-2026-12-21.log"), "ERROR nuevo\n").unwrap();
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 2);
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn monitor_de_aplicacion_sigue_la_ubicacion_configurada() {
+        let carpeta = carpeta_prueba("aplicacion");
+        let ruta = carpeta.join("servicio.log");
+        std::fs::write(&ruta, "arranque\n").unwrap();
+        let bd = bd_monitorizacion();
+        // Sin log configurado no se puede crear.
+        let sin_log = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "aplicacion", "servicio_id": "s1",
+            "nombre_servicio": "Mi app" }));
+        assert_eq!(sin_log["ok"], false);
+        guardar_config(&bd, "s1", &LogConfig {
+            ubicacion: ruta.to_string_lossy().to_string(), activo: true });
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "aplicacion", "servicio_id": "s1",
+            "nombre_servicio": "Mi app" }));
+        assert_eq!(monitor["ok"], true, "{monitor}");
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "nombre": "Fallos",
+            "texto": "FATAL", "accion": "error" }));
+        anadir_lineas(&ruta, "FATAL caida\n");
+        escanear(&bd);
+        let (eventos, _, _) = estado_para_centro(&bd);
+        assert_eq!(eventos[0]["servicio_id"], "s1");
+        assert_eq!(eventos[0]["nombre_servicio"], "Mi app");
+        assert_eq!(eventos[0]["nivel"], "error");
+        // Al borrar el servicio, su monitor se va con él.
+        borrar_monitores_de_servicio(&bd, "s1");
+        assert_eq!(listar_monitores(&bd)["monitores"]
+            .as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn validaciones_de_monitor_y_bloque() {
+        let bd = bd_monitorizacion();
+        assert_eq!(guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero", "ubicacion": "relativo/app.log" }))["ok"], false);
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero", "ubicacion": "/var/log/app-*.log" }));
+        assert_eq!(monitor["ok"], true);
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        // Acumular exige nombre; alertar lo toma del texto.
+        assert_eq!(guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "texto": "login",
+            "accion": "acumular" }))["ok"], false);
+        let bloque = guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "texto": "ERROR",
+            "accion": "alertar" }));
+        assert_eq!(bloque["ok"], true);
+        let lista = listar_monitores(&bd);
+        assert_eq!(lista["monitores"][0]["bloques"][0]["nombre"], "ERROR");
+        // Editar y borrar el bloque.
+        let bloque_id = bloque["id"].as_str().unwrap().to_string();
+        assert_eq!(guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "id": bloque_id,
+            "nombre": "Errores graves", "texto": "FATAL",
+            "accion": "error" }))["ok"], true);
+        let lista = listar_monitores(&bd);
+        assert_eq!(lista["monitores"][0]["bloques"][0]["accion"], "error");
+        assert_eq!(borrar_bloque(&bd, &serde_json::json!({
+            "id": bloque_id }))["existia"], true);
+        assert_eq!(borrar_monitor(&bd, &serde_json::json!({
+            "id": monitor_id }))["existia"], true);
     }
 }
