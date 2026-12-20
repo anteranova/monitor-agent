@@ -2096,6 +2096,27 @@ async fn procesar_comando(cfg: &Config,
                 }
             }
         }
+        Some("comprobar_log") => {
+            // Task: ¿existe el fichero de la ubicación escrita (aún
+            // sin guardar)? Con *, cuántos siguen la estructura.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let ubicacion = comando.get("ubicacion")
+                    .and_then(|v| v.as_str()).unwrap_or("")
+                    .trim().chars().take(1024).collect::<String>();
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = tokio::task::spawn_blocking(move ||
+                        logs::comprobar(&ubicacion)).await
+                        .unwrap_or_else(|_| serde_json::json!({"ok": false,
+                            "existe": false, "patron": false, "cantidad": 0,
+                            "error": "no se pudo comprobar el log"}));
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
         Some("listar_ficheros_log") => {
             // Task: ficheros que siguen la estructura configurada
             // (ubicación con *), del más reciente al más antiguo.

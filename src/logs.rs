@@ -230,6 +230,24 @@ pub fn resolver_fichero(ubicacion: &str, elegido: Option<&str>)
         format!("no se ha encontrado ningún fichero en {ubicacion}"))
 }
 
+/// Comprobación de una ubicación aún sin guardar (icono de chequeo
+/// al añadir/editar): si el fichero existe o, con *, cuántos
+/// ficheros siguen esa estructura. No lee contenido.
+pub fn comprobar(ubicacion: &str) -> serde_json::Value {
+    let patron = ubicacion.contains('*');
+    if ubicacion.trim().is_empty() {
+        return serde_json::json!({"ok": true, "existe": false,
+            "patron": patron, "cantidad": 0});
+    }
+    match listar_ficheros(ubicacion) {
+        Ok(ficheros) => serde_json::json!({"ok": true,
+            "existe": !ficheros.is_empty(), "patron": patron,
+            "cantidad": ficheros.len()}),
+        Err(e) => serde_json::json!({"ok": false, "existe": false,
+            "patron": patron, "cantidad": 0, "error": e}),
+    }
+}
+
 /// Porcentaje-codifica un valor para una cabecera HTTP (el nombre
 /// del fichero puede llevar espacios o acentos).
 fn codificar_cabecera(texto: &str) -> String {
@@ -356,6 +374,29 @@ mod pruebas {
         assert_eq!(resolver_fichero(&patron, None).unwrap().nombre,
                    "app-2026-12-20.log");
         assert!(resolver_fichero(&patron, Some("/etc/passwd")).is_err());
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn comprobar_dice_si_existe_y_cuantos_con_asterisco() {
+        let carpeta = std::env::temp_dir()
+            .join(format!("farant-prueba-comprobar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&carpeta);
+        std::fs::create_dir_all(&carpeta).unwrap();
+        std::fs::write(carpeta.join("app-1.log"), "a").unwrap();
+        std::fs::write(carpeta.join("app-2.log"), "b").unwrap();
+        let uno = comprobar(&format!("{}/app-1.log", carpeta.display()));
+        assert_eq!(uno["existe"], true);
+        assert_eq!(uno["cantidad"], 1);
+        assert_eq!(uno["patron"], false);
+        let varios = comprobar(&format!("{}/app-*.log", carpeta.display()));
+        assert_eq!(varios["existe"], true);
+        assert_eq!(varios["cantidad"], 2);
+        assert_eq!(varios["patron"], true);
+        let ninguno = comprobar(&format!("{}/no-*.log", carpeta.display()));
+        assert_eq!(ninguno["existe"], false);
+        assert_eq!(ninguno["cantidad"], 0);
+        assert_eq!(comprobar("")["existe"], false);
         let _ = std::fs::remove_dir_all(&carpeta);
     }
 
