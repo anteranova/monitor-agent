@@ -5,6 +5,7 @@
 // respuestas de tasks, y bajan los comandos. Sin polling.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
+mod comprobaciones;
 mod docker;
 mod pm2;
 mod herramientas;
@@ -81,6 +82,7 @@ fn leer_config() -> Option<Config> {
 
 fn abrir_bd() -> rusqlite::Connection {
     let _ = std::fs::create_dir_all(carpeta_datos());
+    comprobaciones::fijar_ruta_bd(ruta_bd());
     let bd = rusqlite::Connection::open(ruta_bd()).expect("no se pudo abrir el histórico local");
     // Dos versiones pueden correr a la vez escribiendo el mismo
     // histórico: WAL y espera ante bloqueos para que ninguna pierda
@@ -211,9 +213,9 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             "ALTER TABLE logs_local ADD COLUMN inicios_sesion INTEGER NOT NULL DEFAULT 0",
             []);
     }
-    // Herramientas de diagnóstico programadas (base para la
-    // monitorización periódica sin tasks).
-    herramientas::crear_tabla_programadas(bd);
+    // Comprobaciones periódicas y queries SELECT programadas:
+    // su configuración y la query viven solo en este SQLite.
+    comprobaciones::crear_tablas(bd);
 }
 
 fn nombre_servicio() -> String {
@@ -1180,6 +1182,9 @@ async fn ejecutar_agente() {
                 // Scripts programados (cada ciclo o cada X minutos):
                 // corren en su tarea, sin bloquear la monitorización.
                 scripts::revisar_programados();
+                // Comprobaciones periódicas y queries programadas
+                // (cada ciclo o cada X segundos), sin tasks.
+                comprobaciones::revisar_programadas();
                 enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &mut discos,
                                 &mut servicios, &aplicaciones_guardadas,
                                 &mut aplicaciones_legado).await;
@@ -2344,23 +2349,36 @@ async fn procesar_comando(cfg: &Config,
                 });
             }
         }
-        Some("guardar_herramienta_programada") => {
-            // Base de la monitorización periódica: la configuración
-            // vive solo en este SQLite, como los monitores de logs.
+        Some("listar_comprobaciones") => {
+            // Bloques de la configuración del servidor: solo
+            // metadatos y último estado resumido; la configuración
+            // y la query no salen de este agente.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let resultado = herramientas::guardar_programada(bd, comando);
+                let resultado = comprobaciones::listar(bd);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
-        Some("listar_herramientas_programadas") => {
+        Some("guardar_comprobacion") => {
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let resultado = herramientas::listar_programadas(bd);
+                let resultado = comprobaciones::guardar_herramienta(bd, comando);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
-        Some("borrar_herramienta_programada") => {
+        Some("borrar_comprobacion") => {
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let resultado = herramientas::borrar_programada(bd, comando);
+                let resultado = comprobaciones::borrar_herramienta(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("guardar_consulta_bd_programada") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = comprobaciones::guardar_consulta(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_consulta_bd_programada") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = comprobaciones::borrar_consulta(bd, comando);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
@@ -2582,6 +2600,10 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     // ciclo, para Estadísticas. Solo automáticas, nunca manuales;
     // lista vacía si no hay programados (el centro limpia).
     cuerpo["salidas_scripts"] = scripts::salidas_automaticas();
+    // Comprobaciones periódicas y queries programadas: solo el
+    // estado resumido (y el resultado acotado de la query), nunca
+    // destino, cabeceras, cuerpo ni la query.
+    cuerpo["comprobaciones"] = comprobaciones::estado_para_centro();
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
     }

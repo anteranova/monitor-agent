@@ -3,11 +3,10 @@
 // HTTPS y telnet (conexión TCP). La configuración es un JSON único
 //   {"tipo": "ping"|"webservice"|"https"|"telnet", "destino": "...",
 //    "opciones": {...}}
-// que hoy llega por task manual y mañana se guardará tal cual en
-// la tabla herramientas_programadas de este SQLite para ejecutarse
-// de forma periódica sin tasks entre Farant y el agente: la
-// ejecución (ejecutar) es la misma en ambos casos y el resultado
-// es el mismo JSON completo.
+// que llega por task manual o se guarda tal cual en la tabla
+// herramientas_programadas de este SQLite (ver comprobaciones.rs)
+// para ejecutarse de forma periódica sin tasks entre Farant y el
+// agente: la ejecución (ejecutar) es la misma en ambos casos.
 
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
@@ -1044,94 +1043,6 @@ fn recortar(texto: &str, max: usize) -> String {
     }
 }
 
-// ===== Base para la monitorización periódica =====
-// Las herramientas programadas se guardarán aquí, en el SQLite del
-// agente, con la misma configuración JSON del task manual. Cuando
-// se active la ejecución periódica, el agente las correrá con
-// ejecutar() sin tasks entre Farant y el agente y solo avisará del
-// resultado (alerta si ok=false).
-
-pub fn crear_tabla_programadas(bd: &rusqlite::Connection) {
-    let _ = bd.execute_batch(
-        "CREATE TABLE IF NOT EXISTS herramientas_programadas (
-            id TEXT PRIMARY KEY,
-            nombre TEXT NOT NULL,
-            config TEXT NOT NULL,
-            intervalo_seg INTEGER NOT NULL DEFAULT 300,
-            activa INTEGER NOT NULL DEFAULT 1,
-            ultimo_resultado TEXT,
-            ultima_ejecucion TEXT,
-            creado_en TEXT NOT NULL
-        );");
-}
-
-pub fn guardar_programada(bd: &rusqlite::Connection, comando: &Value) -> Value {
-    let config = comando.get("config").cloned().unwrap_or_else(|| json!({}));
-    let tipo = config.get("tipo").and_then(|v| v.as_str()).unwrap_or("");
-    if !["ping", "webservice", "https", "telnet"].contains(&tipo) {
-        return json!({"ok": false, "error": "tipo de herramienta no válido"});
-    }
-    let id = comando.get("id").and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("h{}", chrono::Utc::now().timestamp_millis()));
-    let nombre = comando.get("nombre").and_then(|v| v.as_str())
-        .unwrap_or("").trim().chars().take(120).collect::<String>();
-    let intervalo = comando.get("intervalo_seg").and_then(|v| v.as_i64())
-        .unwrap_or(300).clamp(30, 86400);
-    let activa = comando.get("activa").and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let r = bd.execute(
-        "INSERT INTO herramientas_programadas
-            (id, nombre, config, intervalo_seg, activa, creado_en)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(id) DO UPDATE SET nombre=?2, config=?3,
-            intervalo_seg=?4, activa=?5",
-        rusqlite::params![id, nombre, config.to_string(), intervalo,
-                          activa as i64, chrono::Utc::now().to_rfc3339()]);
-    match r {
-        Ok(_) => json!({"ok": true, "id": id}),
-        Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
-}
-
-pub fn listar_programadas(bd: &rusqlite::Connection) -> Value {
-    let mut stmt = match bd.prepare(
-        "SELECT id, nombre, config, intervalo_seg, activa,
-                ultimo_resultado, ultima_ejecucion
-         FROM herramientas_programadas ORDER BY creado_en") {
-        Ok(s) => s,
-        Err(e) => return json!({"ok": false, "error": format!("{e}: {:?}", std::error::Error::source(&e))}),
-    };
-    let filas = stmt.query_map([], |f| {
-        Ok(json!({
-            "id": f.get::<_, String>(0)?,
-            "nombre": f.get::<_, String>(1)?,
-            "config": serde_json::from_str::<Value>(
-                &f.get::<_, String>(2)?).unwrap_or_else(|_| json!({})),
-            "intervalo_seg": f.get::<_, i64>(3)?,
-            "activa": f.get::<_, i64>(4)? != 0,
-            "ultimo_resultado": f.get::<_, Option<String>>(5)?
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok()),
-            "ultima_ejecucion": f.get::<_, Option<String>>(6)?,
-        }))
-    });
-    match filas {
-        Ok(iter) => json!({"ok": true,
-            "herramientas": iter.filter_map(|f| f.ok()).collect::<Vec<_>>()}),
-        Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
-}
-
-pub fn borrar_programada(bd: &rusqlite::Connection, comando: &Value) -> Value {
-    let id = comando.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    match bd.execute("DELETE FROM herramientas_programadas WHERE id=?1",
-                     rusqlite::params![id]) {
-        Ok(_) => json!({"ok": true}),
-        Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
-}
-
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -1248,22 +1159,4 @@ mod pruebas {
         assert_eq!(r["ok"], json!(true));
     }
 
-    #[test]
-    fn programadas_se_guardan_en_el_agente() {
-        let bd = rusqlite::Connection::open_in_memory().unwrap();
-        crear_tabla_programadas(&bd);
-        let r = guardar_programada(&bd, &json!({
-            "nombre": "Web principal",
-            "config": {"tipo": "https", "destino": "ejemplo.com"},
-            "intervalo_seg": 300,
-        }));
-        assert_eq!(r["ok"], json!(true));
-        let lista = listar_programadas(&bd);
-        assert_eq!(lista["herramientas"].as_array().unwrap().len(), 1);
-        assert_eq!(lista["herramientas"][0]["config"]["tipo"], json!("https"));
-        let id = lista["herramientas"][0]["id"].as_str().unwrap().to_string();
-        assert_eq!(borrar_programada(&bd, &json!({"id": id}))["ok"], json!(true));
-        assert_eq!(listar_programadas(&bd)["herramientas"]
-            .as_array().unwrap().len(), 0);
-    }
 }

@@ -511,6 +511,11 @@ pub fn borrar_recurso(bd: &rusqlite::Connection, comando: &Value) -> Value {
     if let Err(e) = asegurar_tabla_recursos(bd) {
         return json!({ "ok": false, "error": e });
     }
+    // Sus queries programadas se van con el recurso: sin él solo
+    // darían error en cada ciclo.
+    let _ = bd.execute(
+        "DELETE FROM consultas_bd_programadas WHERE recurso_id=?1",
+        rusqlite::params![recurso_id]);
     match bd.execute("DELETE FROM recursos_bd WHERE id=?1", rusqlite::params![recurso_id]) {
         Ok(_) => {
             println!("Recurso de base de datos {recurso_id} borrado en el agente.");
@@ -3478,6 +3483,408 @@ pub async fn actualizar_fila(conexion: ConexionBd,
         }
     }
 }
+// ---------- Query SELECT programada ----------
+//
+// Una query escrita por el usuario que el agente corre solo, en
+// cada ciclo o cada X segundos, sobre un recurso guardado. La
+// query y las credenciales viven solo en este agente. Defensa en
+// dos capas, pedidas por David: (1) validar que es un SELECT (una
+// sola sentencia SELECT o WITH … SELECT, sin palabras de escritura
+// ni DDL fuera de cadenas/comentarios) y (2) ejecutarla dentro de
+// una transacción de solo lectura con ROLLBACK siempre, nunca
+// COMMIT, para que un UPDATE colado no se ejecute nunca aunque
+// pasara la validación. PostgreSQL además abre la sesión en solo
+// lectura y SQLite el fichero en solo lectura, como el resto.
+
+/// Tope de filas/columnas del resultado que se guarda y viaja en
+/// el ciclo para Estadísticas (se lee una fila más para saber si
+/// hay truncado).
+const QUERY_MAX_FILAS: usize = 50;
+const QUERY_MAX_COLUMNAS: usize = 20;
+const QUERY_MAX_CELDA: usize = 500;
+const QUERY_MAX_TEXTO: usize = 20_000;
+
+/// Palabras que nunca pueden aparecer en una query programada
+/// fuera de cadenas, identificadores citados y comentarios.
+const QUERY_PROHIBIDAS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "CREATE",
+    "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE", "CALL", "EXEC",
+    "EXECUTE", "COPY", "VACUUM", "ANALYZE", "REINDEX", "CLUSTER",
+    "COMMENT", "INTO", "LOCK", "UNLOCK", "SET", "USE", "PRAGMA",
+    "ATTACH", "DETACH", "LOAD", "OUTFILE", "DUMPFILE", "HANDLER",
+    "DO", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
+    "START", "TRANSACTION", "NEXTVAL", "SETVAL", "DBLINK",
+    "LO_EXPORT", "LO_IMPORT", "PG_SLEEP", "SLEEP", "BENCHMARK",
+    "GET_LOCK", "RELEASE_LOCK", "XP_CMDSHELL", "OPENROWSET",
+    "OPENDATASOURCE", "BULK", "BACKUP", "RESTORE", "SHUTDOWN",
+    "KILL", "CHECKPOINT", "LISTEN", "NOTIFY", "DISCARD", "DEALLOCATE",
+    "PREPARE", "DECLARE", "FETCH", "MOVE", "CLOSE", "REFRESH",
+];
+
+/// Valida que la query es un único SELECT (o WITH … SELECT) y
+/// devuelve el texto listo para ejecutar (sin el «;» final).
+/// Tokeniza saltando comentarios (-- y /* */), cadenas ('…' con
+/// '' y \'), identificadores citados ("…", `…`, […]) y cadenas
+/// dollar-quoted de PostgreSQL ($tag$…$tag$): dentro de eso puede
+/// aparecer cualquier palabra sin que cuente.
+pub fn validar_query_select(query: &str) -> Result<String, String> {
+    let texto = query.trim();
+    if texto.is_empty() {
+        return Err("escribe la query SELECT que quieres programar".into());
+    }
+    if texto.len() > QUERY_MAX_TEXTO {
+        return Err("la query es demasiado larga (máx. 20 KB)".into());
+    }
+    let chars: Vec<char> = texto.chars().collect();
+    let mut palabras: Vec<String> = Vec::new();
+    let mut punto_y_coma: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // Comentario de línea y de bloque.
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            let mut nivel = 1;
+            while i < chars.len() && nivel > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    nivel += 1; i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    nivel -= 1; i += 2;
+                } else { i += 1; }
+            }
+            continue;
+        }
+        // Cadena o identificador citado: se salta entero.
+        if matches!(c, '\'' | '"' | '`' | '[') {
+            let cierre = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && c == '\'' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == cierre {
+                    // '' / "" / `` / ]] dentro es el carácter escapado.
+                    if chars.get(i + 1) == Some(&cierre) { i += 2; continue; }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Dollar-quoting de PostgreSQL: $tag$…$tag$.
+        if c == '$' {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'$') {
+                let etiqueta: String = chars[i..=j].iter().collect();
+                let resto: String = chars[j + 1..].iter().collect();
+                match resto.find(&etiqueta) {
+                    Some(pos) => {
+                        i = j + 1 + resto[..pos].chars().count()
+                            + etiqueta.chars().count();
+                        continue;
+                    }
+                    None => {
+                        return Err("la query tiene una cadena sin cerrar".into());
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            punto_y_coma.push(i);
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric()
+                    || chars[j] == '_' || chars[j] == '$') {
+                j += 1;
+            }
+            palabras.push(chars[i..j].iter().collect::<String>()
+                .to_ascii_uppercase());
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    // Un solo «;» y solo al final (tras él, solo espacios).
+    for &pos in &punto_y_coma {
+        if chars[pos + 1..].iter().any(|c| !c.is_whitespace()) {
+            return Err("solo se permite una sentencia SELECT, \
+                        sin «;» separando varias".into());
+        }
+    }
+    let Some(primera) = palabras.first() else {
+        return Err("escribe la query SELECT que quieres programar".into());
+    };
+    if primera != "SELECT" && primera != "WITH" {
+        return Err("solo se permiten queries SELECT (o WITH … SELECT); \
+                    nada de INSERT, UPDATE, DELETE ni DDL".into());
+    }
+    if primera == "WITH" && !palabras.iter().any(|p| p == "SELECT") {
+        return Err("el WITH tiene que terminar en un SELECT".into());
+    }
+    for palabra in &palabras {
+        if QUERY_PROHIBIDAS.contains(&palabra.as_str()) {
+            return Err(format!(
+                "la query contiene «{}», que no se permite en una \
+                 query programada de solo lectura",
+                palabra.to_lowercase()));
+        }
+    }
+    Ok(texto.trim_end_matches(';').trim().to_string())
+}
+
+/// Celda de texto con tope para el resultado guardado/viajero.
+fn celda_query(valor: Value) -> Value {
+    match valor {
+        Value::String(t) if t.chars().count() > QUERY_MAX_CELDA => {
+            json!(format!("{}…",
+                t.chars().take(QUERY_MAX_CELDA).collect::<String>()))
+        }
+        otra => otra,
+    }
+}
+
+/// Recorta el resultado a los topes y monta el JSON final.
+fn resultado_query(columnas: Vec<String>, filas: Vec<Vec<Value>>)
+    -> Result<Value, String>
+{
+    let truncada = filas.len() > QUERY_MAX_FILAS
+        || columnas.len() > QUERY_MAX_COLUMNAS;
+    let columnas: Vec<String> = columnas.into_iter()
+        .take(QUERY_MAX_COLUMNAS)
+        .map(|c| c.chars().take(120).collect()).collect();
+    let total = filas.len().min(QUERY_MAX_FILAS);
+    let filas: Vec<Vec<Value>> = filas.into_iter().take(QUERY_MAX_FILAS)
+        .map(|fila| fila.into_iter().take(QUERY_MAX_COLUMNAS)
+            .map(celda_query).collect())
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "columnas": columnas,
+        "filas": filas,
+        "filas_total": total,
+        "truncada": truncada,
+    }))
+}
+
+fn query_postgresql(c: &ConexionBd, sql: &str) -> Result<Value, String> {
+    let mut cliente = conectar_postgresql(c)?;
+    // Transacción de solo lectura y rollback siempre: nunca commit.
+    let mut tx = cliente.build_transaction().read_only(true).start()
+        .map_err(|e| error_postgres(&e))?;
+    let mensajes = tx.simple_query(sql);
+    let resultado = mensajes.map(|mensajes| {
+        let mut columnas: Vec<String> = Vec::new();
+        let mut filas: Vec<Vec<Value>> = Vec::new();
+        for mensaje in mensajes {
+            match mensaje {
+                postgres::SimpleQueryMessage::RowDescription(cols) => {
+                    columnas = cols.iter()
+                        .map(|col| col.name().to_string()).collect();
+                }
+                postgres::SimpleQueryMessage::Row(fila) => {
+                    if filas.len() <= QUERY_MAX_FILAS {
+                        filas.push((0..fila.len()).map(|i| {
+                            match fila.get(i) {
+                                Some(v) => json!(v),
+                                None => Value::Null,
+                            }
+                        }).collect());
+                    }
+                }
+                postgres::SimpleQueryMessage::CommandComplete(_) => {}
+                _ => {}
+            }
+        }
+        (columnas, filas)
+    }).map_err(|e| error_postgres(&e));
+    let _ = tx.rollback();
+    let (columnas, filas) = resultado?;
+    resultado_query(columnas, filas)
+}
+
+fn valor_mysql_generico(valor: mysql::Value) -> Value {
+    use mysql::Value as V;
+    match valor {
+        V::NULL => Value::Null,
+        V::Int(v) => json!(v),
+        V::UInt(v) => json!(v),
+        V::Float(v) => real_a_json(v as f64),
+        V::Double(v) => real_a_json(v),
+        V::Date(anio, mes, dia, hora, minuto, segundo, micros) => {
+            json!(format!("{anio:04}-{mes:02}-{dia:02} \
+                           {hora:02}:{minuto:02}:{segundo:02}{}",
+                          fraccion_micros(micros)))
+        }
+        V::Time(negativo, dias, hora, minuto, segundo, micros) => {
+            let horas = dias * 24 + hora as u32;
+            json!(format!("{}{horas:02}:{minuto:02}:{segundo:02}{}",
+                          if negativo { "-" } else { "" },
+                          fraccion_micros(micros)))
+        }
+        V::Bytes(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(t) => json!(t),
+            Err(_) => blob_a_string(&bytes, None),
+        },
+    }
+}
+
+fn query_mysql(c: &ConexionBd, sql: &str) -> Result<Value, String> {
+    use mysql::prelude::Queryable;
+    let mut conn = conectar_mysql(c)?;
+    // Transacción READ ONLY y rollback siempre: nunca commit. Un
+    // UPDATE colado dentro de una transacción de solo lectura lo
+    // rechaza el propio motor, y el rollback deshace lo demás.
+    let opciones = mysql::TxOpts::default();
+    opciones.set_access_mode(Some(mysql::AccessMode::ReadOnly));
+    let mut tx = conn.start_transaction(opciones)
+        .map_err(|e| format!("MySQL: {e}"))?;
+    let resultado = (|| -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+        let mut resultado = tx.query_iter(sql)
+            .map_err(|e| format!("MySQL: {e}"))?;
+        let columnas: Vec<String> = resultado.columns().as_ref().iter()
+            .map(|col| col.name_str().into_owned()).collect();
+        let mut filas: Vec<Vec<Value>> = Vec::new();
+        for fila in &mut resultado {
+            let fila = fila.map_err(|e| format!("MySQL: {e}"))?;
+            if filas.len() <= QUERY_MAX_FILAS {
+                filas.push(fila.unwrap().into_iter()
+                    .map(valor_mysql_generico).collect());
+            }
+        }
+        drop(resultado);
+        Ok((columnas, filas))
+    })();
+    let _ = tx.rollback();
+    let (columnas, filas) = resultado?;
+    resultado_query(columnas, filas)
+}
+
+async fn query_sqlserver(c: &ConexionBd, sql: &str)
+    -> Result<Value, String>
+{
+    let mut cliente = conectar_sqlserver(c).await?;
+    // SQL Server no tiene transacción de solo lectura: la
+    // protección es la validación SELECT (sin INTO ni FOR UPDATE
+    // ni CTE con escritura), el timeout y el rollback siempre,
+    // nunca commit. Si BEGIN falla no se ejecuta la query.
+    cliente.execute("BEGIN TRANSACTION", &[]).await
+        .map_err(|e| format!("SQL Server: {e}"))?;
+    let resultado = async {
+        let filas_sql = consultar_sqlserver(&mut cliente, sql, &[]).await?;
+        let columnas: Vec<String> = filas_sql.first()
+            .map(|f| f.columns().iter()
+                .map(|col| col.name().to_string()).collect())
+            .unwrap_or_default();
+        let filas: Vec<Vec<Value>> = filas_sql.iter()
+            .take(QUERY_MAX_FILAS + 1)
+            .map(|fila| fila.cells()
+                .map(|(_, dato)| valor_sqlserver(dato)).collect())
+            .collect();
+        Ok::<_, String>((columnas, filas))
+    }.await;
+    // Rollback pase lo que pase con la query.
+    let _ = cliente.execute("ROLLBACK TRANSACTION", &[]).await;
+    let (columnas, filas) = resultado?;
+    resultado_query(columnas, filas)
+}
+
+fn valor_sqlite_generico(valor: rusqlite::types::ValueRef<'_>) -> Value {
+    use rusqlite::types::ValueRef as V;
+    match valor {
+        V::Null => Value::Null,
+        V::Integer(v) => json!(v),
+        V::Real(v) => real_a_json(v),
+        V::Text(bytes) => json!(String::from_utf8_lossy(bytes).into_owned()),
+        V::Blob(bytes) => blob_a_string(bytes, Some(bytes.len())),
+    }
+}
+
+fn query_sqlite(c: &ConexionBd, sql: &str) -> Result<Value, String> {
+    // Fichero en solo lectura y, aun así, transacción con rollback
+    // siempre, como en el resto de motores.
+    let bd = abrir_sqlite(c)?;
+    bd.execute_batch("BEGIN").map_err(|e| format!("SQLite: {e}"))?;
+    let resultado = (|| -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+        let mut stmt = bd.prepare(sql)
+            .map_err(|e| format!("SQLite: {e}"))?;
+        let columnas: Vec<String> = stmt.column_names().iter()
+            .map(|n| n.to_string()).collect();
+        let mut filas_sql = stmt.query([])
+            .map_err(|e| format!("SQLite: {e}"))?;
+        let mut filas: Vec<Vec<Value>> = Vec::new();
+        while let Some(fila) = filas_sql.next()
+            .map_err(|e| format!("SQLite: {e}"))? {
+            if filas.len() > QUERY_MAX_FILAS { break; }
+            let mut valores = Vec::with_capacity(columnas.len());
+            for i in 0..columnas.len() {
+                let valor = fila.get_ref(i)
+                    .map_err(|e| format!("SQLite: {e}"))?;
+                valores.push(valor_sqlite_generico(valor));
+            }
+            filas.push(valores);
+        }
+        Ok((columnas, filas))
+    })();
+    let _ = bd.execute_batch("ROLLBACK");
+    let (columnas, filas) = resultado?;
+    resultado_query(columnas, filas)
+}
+
+/// Ejecuta una query programada ya validada (se revalida aquí) en
+/// transacción de solo lectura con rollback siempre. Devuelve el
+/// resultado acotado {ok, columnas, filas, filas_total, truncada}
+/// o {ok:false, error} sin la contraseña.
+pub async fn ejecutar_query_select(conexion: ConexionBd, query: String)
+    -> Value
+{
+    let sql = match validar_query_select(&query) {
+        Ok(sql) => sql,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let contrasena = conexion.contrasena.clone();
+    let trabajo = async move {
+        match conexion.tipo.as_str() {
+            "sqlserver" => query_sqlserver(&conexion, &sql).await,
+            _ => {
+                let c = conexion.clone();
+                match tokio::task::spawn_blocking(move || {
+                    match c.tipo.as_str() {
+                        "postgresql" => query_postgresql(&c, &sql),
+                        "mysql" => query_mysql(&c, &sql),
+                        _ => query_sqlite(&c, &sql),
+                    }
+                }).await {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("error interno ejecutando la query: {e}")),
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(20), trabajo).await {
+        Ok(Ok(resultado)) => resultado,
+        Ok(Err(e)) => json!({ "ok": false,
+            "error": limpiar_error(e, &contrasena) }),
+        Err(_) => json!({ "ok": false,
+            "error": "tiempo de espera agotado ejecutando la query (20 s)" }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4714,5 +5121,62 @@ mod tests {
                  DROP TYPE farant_test_estado;",
             ).unwrap();
         }).await.unwrap();
+    }
+    #[test]
+    fn query_select_validacion() {
+        assert!(validar_query_select("SELECT 1").is_ok());
+        assert!(validar_query_select(" select id from t where x='delete from t'; ").is_ok());
+        assert!(validar_query_select(
+            "WITH a AS (SELECT 1 AS n) SELECT n FROM a").is_ok());
+        assert!(validar_query_select(
+            "SELECT * FROM t -- update t set x=1\nWHERE id=1").is_ok());
+        assert!(validar_query_select(
+            "SELECT \"update\" FROM t").is_ok());
+        for mala in [
+            "UPDATE t SET x=1",
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 1; DELETE FROM t",
+            "WITH a AS (DELETE FROM t RETURNING id) SELECT * FROM a",
+            "SELECT * INTO nueva FROM t",
+            "SELECT * FROM t FOR UPDATE",
+            "DROP TABLE t",
+            "SELECT pg_sleep(5)",
+            "",
+            "-- solo un comentario",
+        ] {
+            assert!(validar_query_select(mala).is_err(), "{mala}");
+        }
+    }
+
+    #[tokio::test]
+    async fn query_select_sqlite_y_update_rechazado() {
+        let ruta = std::env::temp_dir()
+            .join(format!("farant-test-query-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&ruta);
+        {
+            let bd = rusqlite::Connection::open(&ruta).unwrap();
+            bd.execute_batch(
+                "CREATE TABLE t (id INTEGER, nombre TEXT); \
+                 INSERT INTO t VALUES (1, 'uno'), (2, 'dos');").unwrap();
+        }
+        let conexion = ConexionBd {
+            tipo: "sqlite".into(),
+            ruta: ruta.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let r = ejecutar_query_select(
+            conexion.clone(), "SELECT id, nombre FROM t ORDER BY id".into()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["columnas"], json!(["id", "nombre"]));
+        assert_eq!(r["filas"], json!([[1, "uno"], [2, "dos"]]));
+        // Un UPDATE colado se rechaza en la validación y no toca nada.
+        let r = ejecutar_query_select(
+            conexion.clone(), "UPDATE t SET nombre='x'".into()).await;
+        assert_eq!(r["ok"], false, "{r}");
+        let r = ejecutar_query_select(
+            conexion, "SELECT nombre FROM t WHERE id=1".into()).await;
+        assert_eq!(r["filas"], json!([["uno"]]), "{r}");
+        let _ = std::fs::remove_file(&ruta);
     }
 }
