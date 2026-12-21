@@ -10,6 +10,7 @@ mod pm2;
 mod herramientas;
 mod logs;
 mod ssh;
+mod scripts;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -1176,6 +1177,9 @@ async fn ejecutar_agente() {
     loop {
         tokio::select! {
             _ = intervalo.tick() => {
+                // Scripts programados (cada ciclo o cada X minutos):
+                // corren en su tarea, sin bloquear la monitorización.
+                scripts::revisar_programados();
                 enviar_metricas(&tx_salida, &conectado, &bd, &mut sistema, &usuarios, &mut discos,
                                 &mut servicios, &aplicaciones_guardadas,
                                 &mut aplicaciones_legado).await;
@@ -2357,6 +2361,47 @@ async fn procesar_comando(cfg: &Config,
         Some("borrar_herramienta_programada") => {
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
                 let resultado = herramientas::borrar_programada(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("subir_script") => {
+            // Task: subir/modificar un script del cliente. El agente
+            // verifica tamaño (1 MB) y checksum SHA-256 antes de
+            // guardarlo en su carpeta de scripts.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::subir(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_script") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::borrar(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("listar_scripts") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::listar();
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("ejecutar_script") => {
+            // Arranca en segundo plano y responde enseguida: el
+            // tiempo máximo lo pone el usuario y puede ser largo.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::ejecutar(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("matar_script") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::matar(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("ver_salida_script") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = scripts::ver_salida(comando);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
