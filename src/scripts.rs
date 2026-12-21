@@ -10,7 +10,8 @@
 // Tasks: subir_script (crear y modificar son el mismo upsert),
 // borrar_script, listar_scripts, ejecutar_script, matar_script y
 // ver_salida_script. La ejecución programada (cada ciclo o cada X
-// minutos) la revisa el bucle principal en cada ciclo de 10 s, sin
+// segundos; la programación es por servidor y la manda el centro)
+// la revisa el bucle principal en cada ciclo de 10 s, sin
 // tasks del centro. Un script en marcha no bloquea la monitorización:
 // corre en su propia tarea y solo puede haber una ejecución por script.
 
@@ -24,16 +25,73 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const TAMANO_MAXIMO: usize = 1024 * 1024; // 1 MB de texto
 const SALIDA_MAXIMA: usize = 1024 * 1024; // tope de salida guardada
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+/// Cuándo corre un script en este servidor: manual, en cada ciclo
+/// (10 s) o cada X segundos. Al deserializar acepta el formato
+/// antiguo {tipo, minutos} (minutos x 60 si no hay segundos); al
+/// serializar manda segundos y también minutos (ceil) por si quien
+/// lo lee es un centro anterior.
+#[derive(Clone)]
 pub struct Programacion {
     /// "manual" | "ciclo" | "intervalo"
-    #[serde(default = "programacion_manual")]
     pub tipo: String,
-    #[serde(default)]
-    pub minutos: i64,
+    pub segundos: i64,
 }
 
 fn programacion_manual() -> String { "manual".into() }
+
+impl Default for Programacion {
+    fn default() -> Self {
+        Programacion { tipo: programacion_manual(), segundos: 300 }
+    }
+}
+
+impl Programacion {
+    /// Tipo válido y segundos con tope (10 s .. 30 días).
+    fn saneada(&self) -> Self {
+        Programacion {
+            tipo: match self.tipo.as_str() {
+                "ciclo" => "ciclo".into(),
+                "intervalo" => "intervalo".into(),
+                _ => "manual".into(),
+            },
+            segundos: self.segundos.clamp(10, 2_592_000),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Programacion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        #[derive(Deserialize)]
+        struct Cruda {
+            #[serde(default = "programacion_manual")]
+            tipo: String,
+            #[serde(default)]
+            segundos: Option<i64>,
+            #[serde(default)]
+            minutos: Option<i64>,
+        }
+        let cruda = Cruda::deserialize(deserializer)?;
+        Ok(Programacion {
+            tipo: cruda.tipo,
+            segundos: cruda.segundos
+                .or_else(|| cruda.minutos.map(|m| m.saturating_mul(60)))
+                .unwrap_or(300),
+        })
+    }
+}
+
+impl Serialize for Programacion {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: serde::Serializer {
+        use serde::ser::SerializeMap;
+        let mut mapa = serializer.serialize_map(Some(3))?;
+        mapa.serialize_entry("tipo", &self.tipo)?;
+        mapa.serialize_entry("segundos", &self.segundos)?;
+        mapa.serialize_entry("minutos", &((self.segundos + 59) / 60))?;
+        mapa.end()
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct UltimaEjecucion {
@@ -199,14 +257,7 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let programacion = Programacion {
-        tipo: match programacion.tipo.as_str() {
-            "ciclo" => "ciclo".into(),
-            "intervalo" => "intervalo".into(),
-            _ => "manual".into(),
-        },
-        minutos: programacion.minutos.clamp(1, 43_200),
-    };
+    let programacion = programacion.saneada();
 
     let _guardia = cerrojo().lock().unwrap();
     if let Err(e) = std::fs::create_dir_all(carpeta) {
@@ -231,7 +282,7 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
     let anterior = descriptor.scripts.iter().find(|s| s.id == id).cloned();
     let proxima = if programacion.tipo == "intervalo" {
         Some((chrono::Utc::now()
-            + chrono::Duration::minutes(programacion.minutos)).to_rfc3339())
+            + chrono::Duration::seconds(programacion.segundos)).to_rfc3339())
     } else {
         None
     };
@@ -418,8 +469,9 @@ pub fn revisar_programados() {
                     if toca {
                         debidos.push(script.id.clone());
                         script.proxima_ejecucion = Some(
-                            (ahora + chrono::Duration::minutes(
-                                script.programacion.minutos.max(1))).to_rfc3339());
+                            (ahora + chrono::Duration::seconds(
+                                script.programacion.segundos.clamp(10, 2_592_000)))
+                                .to_rfc3339());
                         cambiado = true;
                     }
                 }
@@ -643,8 +695,58 @@ mod tests {
             "sistema": sistema_actual(), "contenido": contenido,
             "checksum": checksum_sha256(contenido.as_bytes()),
             "tiempo_max_seg": 10,
-            "programacion": {"tipo": "manual", "minutos": 5},
+            "programacion": {"tipo": "manual", "segundos": 300},
         })
+    }
+
+    #[test]
+    fn programacion_segundos_y_legacy_minutos() {
+        // Formato nuevo: segundos.
+        let nueva: Programacion = serde_json::from_value(
+            serde_json::json!({"tipo": "intervalo", "segundos": 90}))
+            .unwrap();
+        assert_eq!(nueva.segundos, 90);
+        // scripts.json antiguo o centro antiguo: minutos x 60.
+        let legacy: Programacion = serde_json::from_value(
+            serde_json::json!({"tipo": "intervalo", "minutos": 5}))
+            .unwrap();
+        assert_eq!(legacy.segundos, 300);
+        // Con los dos, mandan los segundos.
+        let ambas: Programacion = serde_json::from_value(
+            serde_json::json!({"tipo": "intervalo", "segundos": 45,
+                               "minutos": 5})).unwrap();
+        assert_eq!(ambas.segundos, 45);
+        // Sin nada: manual.
+        let vacia: Programacion =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(vacia.tipo, "manual");
+        // Al serializar van segundos y minutos (ceil).
+        let valor = serde_json::to_value(&nueva).unwrap();
+        assert_eq!(valor["segundos"], 90);
+        assert_eq!(valor["minutos"], 2);
+        // Saneada: tipo desconocido a manual, segundos con tope.
+        let rara = Programacion { tipo: "cuando_sea".into(), segundos: 1 }
+            .saneada();
+        assert_eq!(rara.tipo, "manual");
+        assert_eq!(rara.segundos, 10);
+    }
+
+    #[test]
+    fn subir_con_intervalo_en_segundos_programa_la_proxima() {
+        let carpeta = carpeta_temporal("intervalo");
+        let id = "55555555-5555-5555-5555-555555555555";
+        let mut comando = comando_subida(id, "echo hola");
+        comando["programacion"] =
+            serde_json::json!({"tipo": "intervalo", "segundos": 90});
+        assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
+        let lista = listar_en(&carpeta);
+        assert_eq!(lista["scripts"][0]["programacion"]["segundos"], 90);
+        let proxima = lista["scripts"][0]["proxima_ejecucion"]
+            .as_str().expect("con intervalo hay próxima ejecución");
+        let cuando = chrono::DateTime::parse_from_rfc3339(proxima).unwrap();
+        let faltan = (cuando.with_timezone(&chrono::Utc)
+            - chrono::Utc::now()).num_seconds();
+        assert!((80..=90).contains(&faltan), "faltan {faltan} s");
     }
 
     #[test]
