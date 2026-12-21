@@ -2230,7 +2230,7 @@ async fn procesar_comando(cfg: &Config,
         }
         Some("ejecutar_herramienta") => {
             // Task: herramienta de diagnóstico manual (ping,
-            // webservice o https) ejecutada desde este servidor.
+            // webservice, https o telnet) ejecutada desde este servidor.
             // La configuración es la misma que se guardará para la
             // monitorización periódica en herramientas_programadas.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {

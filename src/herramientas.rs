@@ -1,7 +1,7 @@
 // Herramientas de diagnóstico que ejecuta el agente desde el
-// servidor del cliente: ping, llamada a webservice y diagnóstico
-// HTTPS. La configuración es un JSON único
-//   {"tipo": "ping"|"webservice"|"https", "destino": "...",
+// servidor del cliente: ping, llamada a webservice, diagnóstico
+// HTTPS y telnet (conexión TCP). La configuración es un JSON único
+//   {"tipo": "ping"|"webservice"|"https"|"telnet", "destino": "...",
 //    "opciones": {...}}
 // que hoy llega por task manual y mañana se guardará tal cual en
 // la tabla herramientas_programadas de este SQLite para ejecutarse
@@ -27,6 +27,7 @@ pub async fn ejecutar(config: &Value) -> Value {
         "ping" => ping(&destino, &opciones).await,
         "webservice" => webservice(&destino, &opciones).await,
         "https" => https(&destino, &opciones).await,
+        "telnet" => telnet(&destino, &opciones).await,
         _ => json!({"ok": false, "error": "tipo de herramienta no válido"}),
     };
     if let Some(obj) = resultado.as_object_mut() {
@@ -812,6 +813,227 @@ async fn comprobar_redireccion_http(host: &str, ip: IpAddr) -> Value {
     })
 }
 
+
+// ===== Telnet (conexión TCP) =====
+
+/// Servicio probable según el puerto, solo orientativo.
+fn servicio_probable(puerto: u16) -> Option<&'static str> {
+    Some(match puerto {
+        21 => "FTP", 22 => "SSH", 23 => "Telnet", 25 => "SMTP",
+        53 => "DNS", 80 => "HTTP", 110 => "POP3", 143 => "IMAP",
+        389 => "LDAP", 443 => "HTTPS", 445 => "SMB", 465 => "SMTPS",
+        587 => "SMTP (envío)", 636 => "LDAPS", 993 => "IMAPS",
+        995 => "POP3S", 1433 => "SQL Server", 1521 => "Oracle",
+        3306 => "MySQL/MariaDB", 3389 => "RDP", 5432 => "PostgreSQL",
+        5900 => "VNC", 6379 => "Redis", 8080 => "HTTP alternativo",
+        8443 => "HTTPS alternativo", 9200 => "Elasticsearch",
+        11211 => "Memcached", 27017 => "MongoDB",
+        _ => return None,
+    })
+}
+
+/// Quita las secuencias de negociación telnet (IAC …) de lo
+/// recibido y dice si las había. El resto se devuelve como texto.
+fn limpiar_telnet(bytes: &[u8]) -> (String, bool) {
+    const IAC: u8 = 255;
+    let mut limpio = Vec::with_capacity(bytes.len());
+    let mut negociacion = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == IAC && i + 1 < bytes.len() {
+            negociacion = true;
+            match bytes[i + 1] {
+                IAC => { limpio.push(IAC); i += 2; }
+                // SB … SE: subnegociación, se salta entera.
+                250 => {
+                    i += 2;
+                    while i + 1 < bytes.len()
+                        && !(bytes[i] == IAC && bytes[i + 1] == 240) {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                // WILL/WONT/DO/DONT llevan un byte de opción.
+                251..=254 => { i += 3; }
+                _ => { i += 2; }
+            }
+        } else {
+            limpio.push(bytes[i]);
+            i += 1;
+        }
+    }
+    (String::from_utf8_lossy(&limpio).to_string(), negociacion)
+}
+
+/// Lee lo que el servicio mande hasta que calle `espera` o se
+/// llegue al tope. Devuelve los bytes leídos.
+async fn leer_respuesta(
+    socket: &mut tokio::net::TcpStream, espera: Duration,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut datos = Vec::new();
+    let mut buf = [0u8; 4096];
+    // Primera lectura con la espera completa; si llega algo, se
+    // sigue leyendo con esperas cortas hasta que calle.
+    let mut limite = espera;
+    loop {
+        if datos.len() >= 16384 { break; }
+        match tokio::time::timeout(limite, socket.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                datos.extend_from_slice(&buf[..n]);
+                limite = Duration::from_millis(400);
+            }
+        }
+    }
+    datos
+}
+
+fn clasificar_error_tcp(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused =>
+            "conexión rechazada: el host responde pero nada escucha en ese puerto".to_string(),
+        TimedOut =>
+            "sin respuesta: un cortafuegos filtra el puerto o el host está caído".to_string(),
+        HostUnreachable | NetworkUnreachable =>
+            "host o red inalcanzable desde este servidor".to_string(),
+        _ => format!("error de conexión: {e}"),
+    }
+}
+
+async fn telnet(destino: &str, opciones: &Value) -> Value {
+    // Acepta "ejemplo.com" o "ejemplo.com:22".
+    let texto = destino.trim();
+    let (host, puerto_destino) = if let Some((h, p)) = texto.rsplit_once(':') {
+        if !h.contains(':') && p.parse::<u16>().is_ok() {
+            (h.to_string(), p.parse::<u16>().ok())
+        } else {
+            (texto.to_string(), None)
+        }
+    } else {
+        (texto.to_string(), None)
+    };
+    let host = host.trim_matches(|c| c == '[' || c == ']').to_string();
+    if !host_valido(&host) {
+        return json!({"ok": false,
+            "error": "escribe un host o una IP válidos, sin espacios"});
+    }
+    let puerto = opt_u64(opciones, "puerto",
+        puerto_destino.unwrap_or(23) as u64, 1, 65535) as u16;
+    let timeout_s = opt_u64(opciones, "timeout_s", 10, 1, 30);
+    let espera_banner_ms = opt_u64(opciones, "espera_banner_ms", 2000, 0, 10000);
+    let texto_enviar = opciones.get("texto_enviar")
+        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if texto_enviar.len() > 4096 {
+        return json!({"ok": false,
+            "error": "el texto a enviar es demasiado grande (máx. 4 KB)"});
+    }
+    let enviar_crlf = opt_bool(opciones, "enviar_crlf", true);
+
+    let (ips, dns_ms) = match resolver(&host, puerto).await {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+
+    // Se prueba cada IP resuelta (máx. 4) hasta que una conecte:
+    // así se ve si, por ejemplo, IPv6 está roto y IPv4 va.
+    let mut intentos = Vec::new();
+    let mut conectado = None;
+    for ip in ips.iter().take(4) {
+        let inicio = Instant::now();
+        let intento = tokio::time::timeout(
+            Duration::from_secs(timeout_s),
+            tokio::net::TcpStream::connect(SocketAddr::new(*ip, puerto)),
+        ).await;
+        let ms = inicio.elapsed().as_millis() as u64;
+        match intento {
+            Ok(Ok(socket)) => {
+                intentos.push(json!({"ip": ip.to_string(), "ok": true,
+                                     "ms": ms, "error": Value::Null}));
+                conectado = Some((*ip, socket, ms));
+                break;
+            }
+            Ok(Err(e)) => intentos.push(json!({"ip": ip.to_string(),
+                "ok": false, "ms": ms, "error": clasificar_error_tcp(&e)})),
+            Err(_) => intentos.push(json!({"ip": ip.to_string(),
+                "ok": false, "ms": ms,
+                "error": "sin respuesta: un cortafuegos filtra el puerto o el host está caído"})),
+        }
+    }
+    let Some((ip, mut socket, tcp_ms)) = conectado else {
+        let error = intentos.last()
+            .and_then(|i| i["error"].as_str()).unwrap_or("no se pudo conectar")
+            .to_string();
+        return json!({
+            "ok": false,
+            "resumen": format!("No conecta a {host}:{puerto}"),
+            "error": error,
+            "host": host, "puerto": puerto,
+            "servicio_probable": servicio_probable(puerto),
+            "ips": ips_json(&ips), "dns_ms": dns_ms,
+            "intentos": intentos,
+            "avisos": [],
+        });
+    };
+    let direccion_local = socket.local_addr().map(|a| a.to_string()).ok();
+
+    // Banner inicial, si el servicio saluda primero (SSH, SMTP…).
+    let banner_bytes = if espera_banner_ms > 0 {
+        leer_respuesta(&mut socket,
+                       Duration::from_millis(espera_banner_ms)).await
+    } else { Vec::new() };
+    let (banner, negociacion) = limpiar_telnet(&banner_bytes);
+
+    // Texto opcional a enviar y su respuesta.
+    let mut respuesta = String::new();
+    let mut respuesta_bytes = 0usize;
+    let mut enviado = false;
+    if !texto_enviar.is_empty() {
+        use tokio::io::AsyncWriteExt;
+        let mut datos = texto_enviar.clone();
+        if enviar_crlf && !datos.ends_with('\n') { datos.push_str("\r\n"); }
+        if socket.write_all(datos.as_bytes()).await.is_ok() {
+            enviado = true;
+            let bytes = leer_respuesta(&mut socket,
+                Duration::from_millis(espera_banner_ms.max(1000))).await;
+            respuesta_bytes = bytes.len();
+            respuesta = limpiar_telnet(&bytes).0;
+        }
+    }
+
+    let mut avisos = Vec::new();
+    if banner_bytes.is_empty() && !enviado {
+        avisos.push("Conecta, pero el servicio no manda banner: muchos esperan a que el cliente hable primero. Prueba a enviar un texto.".to_string());
+    }
+    if puerto == 23 {
+        avisos.push("Telnet va sin cifrar: no lo uses con credenciales.".to_string());
+    }
+    if intentos.len() > 1 {
+        avisos.push("Alguna IP resuelta no conectó; mira los intentos.".to_string());
+    }
+    json!({
+        "ok": true,
+        "resumen": format!("Conectado a {host}:{puerto} en {tcp_ms} ms"),
+        "host": host,
+        "puerto": puerto,
+        "servicio_probable": servicio_probable(puerto),
+        "ips": ips_json(&ips),
+        "dns_ms": dns_ms,
+        "intentos": intentos,
+        "ip_conectada": ip.to_string(),
+        "tcp_ms": tcp_ms,
+        "direccion_local": direccion_local,
+        "banner": recortar(banner.trim_end(), 4000),
+        "banner_bytes": banner_bytes.len(),
+        "negociacion_telnet": negociacion,
+        "enviado": enviado,
+        "respuesta": recortar(respuesta.trim_end(), 4000),
+        "respuesta_bytes": respuesta_bytes,
+        "avisos": avisos,
+    })
+}
+
 fn recortar(texto: &str, max: usize) -> String {
     if texto.len() <= max {
         texto.to_string()
@@ -846,7 +1068,7 @@ pub fn crear_tabla_programadas(bd: &rusqlite::Connection) {
 pub fn guardar_programada(bd: &rusqlite::Connection, comando: &Value) -> Value {
     let config = comando.get("config").cloned().unwrap_or_else(|| json!({}));
     let tipo = config.get("tipo").and_then(|v| v.as_str()).unwrap_or("");
-    if !["ping", "webservice", "https"].contains(&tipo) {
+    if !["ping", "webservice", "https", "telnet"].contains(&tipo) {
         return json!({"ok": false, "error": "tipo de herramienta no válido"});
     }
     let id = comando.get("id").and_then(|v| v.as_str())
@@ -968,6 +1190,62 @@ mod pruebas {
             "destino": "farant.es", "opciones": {}})).await;
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         assert_eq!(r["certificado_valido"], json!(true));
+    }
+
+
+    #[test]
+    fn limpia_negociacion_telnet() {
+        // IAC WILL ECHO, IAC DO TERMINAL-TYPE + texto normal.
+        let datos = [255, 251, 1, 255, 253, 24, b'H', b'o', b'l', b'a', b'\r', b'\n'];
+        let (texto, negociacion) = limpiar_telnet(&datos);
+        assert_eq!(texto, "Hola\r\n");
+        assert!(negociacion);
+        let (texto, negociacion) = limpiar_telnet(b"SSH-2.0-OpenSSH\r\n");
+        assert_eq!(texto, "SSH-2.0-OpenSSH\r\n");
+        assert!(!negociacion);
+    }
+
+    #[tokio::test]
+    async fn telnet_lee_banner_y_respuesta() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let escucha = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = escucha.accept().await.unwrap();
+            socket.write_all(b"220 servicio listo\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("HELO"));
+            socket.write_all(b"250 hola\r\n").await.unwrap();
+        });
+        let r = ejecutar(&json!({"tipo": "telnet", "destino": "127.0.0.1",
+            "opciones": {"puerto": puerto, "texto_enviar": "HELO farant",
+                         "espera_banner_ms": 1000}})).await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert!(r["banner"].as_str().unwrap().contains("220"));
+        assert!(r["respuesta"].as_str().unwrap().contains("250"));
+    }
+
+    #[tokio::test]
+    async fn telnet_puerto_cerrado_rechaza() {
+        // Puerto libre y cerrado al momento: conexión rechazada.
+        let escucha = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        drop(escucha);
+        let r = ejecutar(&json!({"tipo": "telnet",
+            "destino": format!("127.0.0.1:{puerto}"),
+            "opciones": {"timeout_s": 2}})).await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert!(r["error"].as_str().unwrap().contains("rechazada"), "{r}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn telnet_real() {
+        let r = ejecutar(&json!({"tipo": "telnet",
+            "destino": "farant.es:443", "opciones": {}})).await;
+        println!("{}", serde_json::to_string_pretty(&r).unwrap());
+        assert_eq!(r["ok"], json!(true));
     }
 
     #[test]
