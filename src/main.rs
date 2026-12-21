@@ -5,6 +5,7 @@
 // respuestas de tasks, y bajan los comandos. Sin polling.
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
+mod herramientas;
 mod logs;
 mod ssh;
 
@@ -207,6 +208,9 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             "ALTER TABLE logs_local ADD COLUMN inicios_sesion INTEGER NOT NULL DEFAULT 0",
             []);
     }
+    // Herramientas de diagnóstico programadas (base para la
+    // monitorización periódica sin tasks).
+    herramientas::crear_tabla_programadas(bd);
 }
 
 fn nombre_servicio() -> String {
@@ -2222,6 +2226,44 @@ async fn procesar_comando(cfg: &Config,
                         "tipo": "task_respuesta", "task_id": task_id,
                         "resultado": resultado}));
                 });
+            }
+        }
+        Some("ejecutar_herramienta") => {
+            // Task: herramienta de diagnóstico manual (ping,
+            // webservice o https) ejecutada desde este servidor.
+            // La configuración es la misma que se guardará para la
+            // monitorización periódica en herramientas_programadas.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let config = comando.get("config").cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado = herramientas::ejecutar(&config).await;
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
+        Some("guardar_herramienta_programada") => {
+            // Base de la monitorización periódica: la configuración
+            // vive solo en este SQLite, como los monitores de logs.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = herramientas::guardar_programada(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("listar_herramientas_programadas") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = herramientas::listar_programadas(bd);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("borrar_herramienta_programada") => {
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = herramientas::borrar_programada(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
         Some("subir_log") => {
