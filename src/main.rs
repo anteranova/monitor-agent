@@ -15,7 +15,7 @@ mod scripts;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use sysinfo::{Disks, ProcessesToUpdate, System, Users};
+use sysinfo::{Disks, Networks, ProcessesToUpdate, System, Users};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVIDOR_DEFECTO: &str = "https://farant.es";
@@ -229,6 +229,30 @@ struct RespuestaRegistro { estado: Option<String>, token: Option<String> }
 // Se conecta como pendiente y espera, latiendo cada 10 segundos, hasta
 // que el usuario configure el servidor en el panel y el centro entregue
 // el token definitivo. Si el agente se para antes, no queda nada creado.
+/// IPs locales (internas) del equipo: direcciones de sus interfaces
+/// sin loopback ni link-local. Viajan al centro para mostrarlas en
+/// los detalles del servidor junto a la IP pública.
+fn ips_locales() -> Vec<String> {
+    let redes = Networks::new_with_refreshed_list();
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for (_, datos) in redes.iter() {
+        for red in datos.ip_networks() {
+            let ip = red.addr;
+            let descartar = ip.is_loopback() || ip.is_unspecified()
+                || ip.is_multicast()
+                || match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_link_local(),
+                    std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+                };
+            if !descartar && !ips.contains(&ip) { ips.push(ip); }
+        }
+    }
+    // IPv4 primero: es la interna que se busca de un vistazo.
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips.truncate(16);
+    ips.iter().map(|ip| ip.to_string()).collect()
+}
+
 async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &str) -> Result<Config, String> {
     let hostname = System::host_name().unwrap_or_else(|| "sin-nombre".into());
     let so = format!("{} {}", System::name().unwrap_or_default(), System::os_version().unwrap_or_default());
@@ -239,7 +263,8 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
                 "token": token_registro,
                 "hostname": hostname,
                 "sistema_operativo": so.trim(),
-                "version": VERSION
+                "version": VERSION,
+                "ips_locales": ips_locales()
             }))
             .send().await;
         match resp {
@@ -2569,6 +2594,7 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     // Nunca líneas de log.
     let (eventos_log, bloques_alerta_log, acumulados_log) =
         logs::estado_para_centro(bd);
+    cuerpo["ips_locales"] = serde_json::json!(ips_locales());
     cuerpo["logs_eventos"] = eventos_log;
     cuerpo["logs_bloques_alerta"] = bloques_alerta_log;
     cuerpo["acumulados_log"] = acumulados_log;
