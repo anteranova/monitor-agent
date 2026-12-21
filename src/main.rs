@@ -2578,6 +2578,10 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     if let Some(estado_pm2) = pm2::estado_para_centro(aplicaciones_guardadas) {
         cuerpo["procesos_pm2"] = estado_pm2;
     }
+    // Scripts programados: su última salida automática en cada
+    // ciclo, para Estadísticas. Solo automáticas, nunca manuales;
+    // lista vacía si no hay programados (el centro limpia).
+    cuerpo["salidas_scripts"] = scripts::salidas_automaticas();
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
     }

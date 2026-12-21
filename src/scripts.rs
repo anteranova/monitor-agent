@@ -14,6 +14,11 @@
 // la revisa el bucle principal en cada ciclo de 10 s, sin
 // tasks del centro. Un script en marcha no bloquea la monitorización:
 // corre en su propia tarea y solo puede haber una ejecución por script.
+//
+// La última ejecución AUTOMÁTICA se guarda aparte (ultima_automatica
+// y fichero <id>_exec_auto_<timestamp>.txt): una ejecución manual no
+// la pisa. En cada ciclo de 10 s, la salida automática de los
+// scripts programados viaja al centro para Estadísticas.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,6 +29,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const TAMANO_MAXIMO: usize = 1024 * 1024; // 1 MB de texto
 const SALIDA_MAXIMA: usize = 1024 * 1024; // tope de salida guardada
+/// Tope de salida automática que viaja en cada ciclo (la cola, que
+/// es lo último que imprimió el script): el fichero guarda hasta
+/// SALIDA_MAXIMA y se lee entero desde Recursos.
+const SALIDA_CICLO_MAXIMA: usize = 64 * 1024;
 
 /// Cuándo corre un script en este servidor: manual, en cada ciclo
 /// (10 s) o cada X segundos. Al deserializar acepta el formato
@@ -131,6 +140,10 @@ pub struct ScriptLocal {
     pub proxima_ejecucion: Option<String>,
     #[serde(default)]
     pub ultima_ejecucion: Option<UltimaEjecucion>,
+    /// Última ejecución programada, aparte de la general: una
+    /// manual no la pisa y es la que se enseña en Estadísticas.
+    #[serde(default)]
+    pub ultima_automatica: Option<UltimaEjecucion>,
     #[serde(default)]
     pub actualizado_en: String,
 }
@@ -280,11 +293,29 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
 
     let mut descriptor = leer_descriptor(carpeta);
     let anterior = descriptor.scripts.iter().find(|s| s.id == id).cloned();
-    let proxima = if programacion.tipo == "intervalo" {
+    // Al configurar «cada cierto tiempo» (antes manual o no estaba)
+    // se ejecuta una vez en el momento y la cadencia cuenta desde
+    // ahí. Si ya era intervalo y solo cambia el tiempo (o se
+    // re-sube el contenido), no se ejecuta: sigue su cadencia.
+    let tipo_anterior = anterior.as_ref()
+        .map(|a| a.programacion.tipo.as_str()).unwrap_or("manual");
+    let ejecutar_ahora = programacion.tipo == "intervalo"
+        && tipo_anterior == "manual";
+    let hay_runtime = tokio::runtime::Handle::try_current().is_ok();
+    let proxima = if programacion.tipo != "intervalo" {
+        None
+    } else if tipo_anterior == "intervalo" {
+        anterior.as_ref().and_then(|a| a.proxima_ejecucion.clone())
+            .or_else(|| Some((chrono::Utc::now()
+                + chrono::Duration::seconds(programacion.segundos))
+                .to_rfc3339()))
+    } else if ejecutar_ahora && !hay_runtime {
+        // Sin runtime no se puede lanzar aquí: queda debida y la
+        // revisión del siguiente ciclo la ejecuta.
+        Some(chrono::Utc::now().to_rfc3339())
+    } else {
         Some((chrono::Utc::now()
             + chrono::Duration::seconds(programacion.segundos)).to_rfc3339())
-    } else {
-        None
     };
     let entrada = ScriptLocal {
         id: id.clone(),
@@ -296,14 +327,22 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
         tiempo_max_seg,
         programacion,
         proxima_ejecucion: proxima,
-        ultima_ejecucion: anterior.and_then(|a| a.ultima_ejecucion),
+        ultima_ejecucion: anterior.as_ref().and_then(|a| a.ultima_ejecucion.clone()),
+        ultima_automatica: anterior.and_then(|a| a.ultima_automatica),
         actualizado_en: chrono::Utc::now().to_rfc3339(),
     };
     descriptor.scripts.retain(|s| s.id != id);
     descriptor.scripts.push(entrada);
     descriptor.scripts.sort_by(|a, b| a.nombre.cmp(&b.nombre));
     match guardar_descriptor(carpeta, &descriptor) {
-        Ok(()) => serde_json::json!({"ok": true, "script_id": id}),
+        Ok(()) => {
+            drop(_guardia);
+            if ejecutar_ahora && hay_runtime {
+                // La ejecución de configuración, en el momento.
+                let _ = ejecutar_en(carpeta, &id, "programada");
+            }
+            serde_json::json!({"ok": true, "script_id": id})
+        }
         Err(e) => error(&e),
     }
 }
@@ -325,18 +364,27 @@ fn borrar_en(carpeta: &Path, id: &str) -> serde_json::Value {
     for ext in ["ps1", "sh", "tmp"] {
         let _ = std::fs::remove_file(carpeta.join(format!("{id}.{ext}")));
     }
-    borrar_salidas(carpeta, id);
+    borrar_salidas(carpeta, id, false);
+    borrar_salidas(carpeta, id, true);
     match guardar_descriptor(carpeta, &descriptor) {
         Ok(()) => serde_json::json!({"ok": true, "script_id": id, "existia": existia}),
         Err(e) => error(&e),
     }
 }
 
-fn borrar_salidas(carpeta: &Path, id: &str) {
+/// Borra las salidas guardadas de un script: las generales
+/// (<id>_exec_*) o solo las automáticas (<id>_exec_auto_*), sin que
+/// una ejecución manual se lleve la automática ni al revés.
+fn borrar_salidas(carpeta: &Path, id: &str, automaticas: bool) {
     let prefijo = format!("{id}_exec_");
+    let prefijo_auto = format!("{id}_exec_auto_");
     if let Ok(entradas) = std::fs::read_dir(carpeta) {
         for entrada in entradas.flatten() {
-            if entrada.file_name().to_string_lossy().starts_with(&prefijo) {
+            let nombre = entrada.file_name().to_string_lossy().to_string();
+            let es_auto = nombre.starts_with(&prefijo_auto);
+            let toca = if automaticas { es_auto }
+                else { nombre.starts_with(&prefijo) && !es_auto };
+            if toca {
                 let _ = std::fs::remove_file(entrada.path());
             }
         }
@@ -493,12 +541,14 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
                           origen: &str, senal: EnCurso) {
     let inicio = chrono::Utc::now();
     let t0 = std::time::Instant::now();
+    // En curso solo en la general: la automática conserva la salida
+    // anterior hasta que esta termina, sin parpadeo en Estadísticas.
     actualizar_ultima(carpeta, &script.id, UltimaEjecucion {
         fecha: inicio.to_rfc3339(),
         estado: "en_curso".into(),
         origen: origen.to_string(),
         ..Default::default()
-    });
+    }, false);
 
     let mut comando = comando_script(&script.sistema, ruta);
     comando.stdin(std::process::Stdio::null())
@@ -561,9 +611,13 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
     let (estado, codigo, stdout, stderr, truncada) = resultado;
 
     // Solo la última salida: se borran las anteriores y se guarda
-    // esta en <id>_exec_<timestamp>.txt, como texto plano.
+    // esta en <id>_exec_<timestamp>.txt, como texto plano. Si es
+    // programada, además en <id>_exec_auto_<timestamp>.txt, para
+    // que una manual posterior no pise la automática.
+    let automatica = origen == "programada";
     let marca = inicio.format("%Y%m%dT%H%M%SZ").to_string();
     let fichero = format!("{}_exec_{marca}.txt", script.id);
+    let fichero_auto = format!("{}_exec_auto_{marca}.txt", script.id);
     let mut contenido = Vec::new();
     contenido.extend_from_slice(&stdout);
     if !stderr.is_empty() {
@@ -579,13 +633,20 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
     }
     {
         let _guardia = cerrojo().lock().unwrap();
-        borrar_salidas(carpeta, &script.id);
+        borrar_salidas(carpeta, &script.id, false);
         let ruta_salida = carpeta.join(&fichero);
         if std::fs::write(&ruta_salida, &contenido).is_ok() {
             proteger(&ruta_salida, false);
         }
+        if automatica {
+            borrar_salidas(carpeta, &script.id, true);
+            let ruta_auto = carpeta.join(&fichero_auto);
+            if std::fs::write(&ruta_auto, &contenido).is_ok() {
+                proteger(&ruta_auto, false);
+            }
+        }
     }
-    actualizar_ultima(carpeta, &script.id, UltimaEjecucion {
+    let ultima = UltimaEjecucion {
         fecha: inicio.to_rfc3339(),
         fin: Some(chrono::Utc::now().to_rfc3339()),
         estado,
@@ -594,19 +655,81 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
         fichero_salida: Some(fichero),
         truncada,
         origen: origen.to_string(),
-    });
+    };
+    actualizar_ultima(carpeta, &script.id, ultima.clone(), false);
+    if automatica {
+        let mut ultima_auto = ultima;
+        ultima_auto.fichero_salida = Some(fichero_auto);
+        actualizar_ultima(carpeta, &script.id, ultima_auto, true);
+    }
     en_curso().lock().unwrap().remove(&script.id);
     println!("Script {} ({}) ejecutado: {} en {} ms.",
              script.nombre, script.id, origen, t0.elapsed().as_millis());
 }
 
-fn actualizar_ultima(carpeta: &Path, id: &str, ultima: UltimaEjecucion) {
+fn actualizar_ultima(carpeta: &Path, id: &str, ultima: UltimaEjecucion,
+                     automatica: bool) {
     let _guardia = cerrojo().lock().unwrap();
     let mut descriptor = leer_descriptor(carpeta);
     if let Some(script) = descriptor.scripts.iter_mut().find(|s| s.id == id) {
-        script.ultima_ejecucion = Some(ultima);
+        if automatica {
+            script.ultima_automatica = Some(ultima);
+        } else {
+            script.ultima_ejecucion = Some(ultima);
+        }
         let _ = guardar_descriptor(carpeta, &descriptor);
     }
+}
+
+/// Salidas automáticas para el ciclo de 10 s: una entrada por
+/// script programado (ciclo o intervalo), con su última salida
+/// automática como texto (cola de hasta 64 KB). Los manuales no
+/// viajan; sin programados, lista vacía y el centro limpia.
+pub fn salidas_automaticas() -> serde_json::Value {
+    salidas_automaticas_en(&carpeta_scripts())
+}
+
+fn salidas_automaticas_en(carpeta: &Path) -> serde_json::Value {
+    let descriptor = leer_descriptor(carpeta);
+    let corriendo = en_curso().lock().unwrap();
+    let lista: Vec<serde_json::Value> = descriptor.scripts.iter()
+        .filter(|s| s.programacion.tipo != "manual")
+        .map(|s| {
+            let ultima = s.ultima_automatica.clone();
+            let (salida, recortada) = ultima.as_ref()
+                .and_then(|u| u.fichero_salida.clone())
+                .and_then(|fichero| {
+                    let nombre = Path::new(&fichero).file_name()?
+                        .to_string_lossy().to_string();
+                    std::fs::read(carpeta.join(nombre)).ok()
+                })
+                .map(|bytes| {
+                    if bytes.len() <= SALIDA_CICLO_MAXIMA {
+                        (String::from_utf8_lossy(&bytes).to_string(), false)
+                    } else {
+                        // Cola: lo último impreso; se descarta la
+                        // primera línea parcial del corte.
+                        let cola = &bytes[bytes.len() - SALIDA_CICLO_MAXIMA..];
+                        let texto = String::from_utf8_lossy(cola).to_string();
+                        let texto = match texto.find('\n') {
+                            Some(i) => texto[i + 1..].to_string(),
+                            None => texto,
+                        };
+                        (texto, true)
+                    }
+                })
+                .unwrap_or_default();
+            serde_json::json!({
+                "script_id": s.id,
+                "nombre": s.nombre,
+                "programacion": s.programacion,
+                "en_curso": corriendo.contains_key(&s.id),
+                "ultima_automatica": ultima,
+                "salida": salida,
+                "salida_recortada": recortada,
+            })
+        }).collect();
+    serde_json::json!(lista)
 }
 
 /// Intérprete con argumentos fijos, sin shell intermedia nuestra:
@@ -741,12 +864,21 @@ mod tests {
         assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
         let lista = listar_en(&carpeta);
         assert_eq!(lista["scripts"][0]["programacion"]["segundos"], 90);
+        // Al configurarlo se ejecuta una vez: sin runtime en el test
+        // queda debida para la revisión del siguiente ciclo.
         let proxima = lista["scripts"][0]["proxima_ejecucion"]
             .as_str().expect("con intervalo hay próxima ejecución");
         let cuando = chrono::DateTime::parse_from_rfc3339(proxima).unwrap();
         let faltan = (cuando.with_timezone(&chrono::Utc)
             - chrono::Utc::now()).num_seconds();
-        assert!((80..=90).contains(&faltan), "faltan {faltan} s");
+        assert!(faltan <= 1, "debida ya, faltan {faltan} s");
+        // Cambiar el tiempo no la ejecuta ni mueve su cadencia.
+        comando["programacion"] =
+            serde_json::json!({"tipo": "intervalo", "segundos": 3600});
+        assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
+        let lista = listar_en(&carpeta);
+        assert_eq!(lista["scripts"][0]["programacion"]["segundos"], 3600);
+        assert_eq!(lista["scripts"][0]["proxima_ejecucion"], proxima);
     }
 
     #[test]
@@ -793,6 +925,73 @@ mod tests {
         assert_eq!(salidas, 1);
         assert_eq!(borrar_en(&carpeta, id)["ok"], true);
         assert_eq!(listar_en(&carpeta)["scripts"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn la_manual_no_pisa_la_salida_automatica() {
+        let carpeta = carpeta_temporal("automatica");
+        let id = "66666666-6666-6666-6666-666666666666";
+        let contenido = if cfg!(windows) { "Write-Output auto" } else { "echo auto" };
+        let mut comando = comando_subida(id, contenido);
+        comando["programacion"] = serde_json::json!({"tipo": "ciclo"});
+        assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
+        // Sin ejecutar aún: viaja programado, sin salida.
+        let antes = salidas_automaticas_en(&carpeta);
+        assert_eq!(antes.as_array().unwrap().len(), 1);
+        assert_eq!(antes[0]["salida"], "");
+        assert_eq!(ejecutar_en(&carpeta, id, "programada")["ok"], true);
+        for _ in 0..100 {
+            if !en_curso().lock().unwrap().contains_key(id) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let despues = salidas_automaticas_en(&carpeta);
+        assert!(despues[0]["salida"].as_str().unwrap().contains("auto"));
+        assert_eq!(despues[0]["ultima_automatica"]["origen"], "programada");
+        // Una manual posterior no pisa la automática.
+        assert_eq!(ejecutar_en(&carpeta, id, "manual")["ok"], true);
+        for _ in 0..100 {
+            if !en_curso().lock().unwrap().contains_key(id) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tras_manual = salidas_automaticas_en(&carpeta);
+        assert!(tras_manual[0]["salida"].as_str().unwrap().contains("auto"));
+        assert_eq!(tras_manual[0]["ultima_automatica"]["origen"], "programada");
+        // Un script manual no viaja en el ciclo.
+        let id_manual = "77777777-7777-7777-7777-777777777777";
+        assert_eq!(subir_en(&carpeta,
+            &comando_subida(id_manual, contenido))["ok"], true);
+        assert_eq!(salidas_automaticas_en(&carpeta)
+            .as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn configurar_intervalo_ejecuta_una_vez() {
+        let carpeta = carpeta_temporal("configurar-intervalo");
+        let id = "88888888-8888-8888-8888-888888888888";
+        let contenido = if cfg!(windows) { "Write-Output hola" } else { "echo hola" };
+        // Primero manual: no se ejecuta nada.
+        assert_eq!(subir_en(&carpeta, &comando_subida(id, contenido))["ok"], true);
+        assert!(listar_en(&carpeta)["scripts"][0]["ultima_automatica"].is_null());
+        // Al configurarlo cada cierto tiempo: una ejecución ya.
+        let mut comando = comando_subida(id, contenido);
+        comando["programacion"] =
+            serde_json::json!({"tipo": "intervalo", "segundos": 3600});
+        assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
+        for _ in 0..100 {
+            if !en_curso().lock().unwrap().contains_key(id) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let salidas = salidas_automaticas_en(&carpeta);
+        assert!(salidas[0]["salida"].as_str().unwrap().contains("hola"));
+        // Cambiar el tiempo no lo vuelve a ejecutar.
+        let fecha = salidas[0]["ultima_automatica"]["fecha"].clone();
+        comando["programacion"] =
+            serde_json::json!({"tipo": "intervalo", "segundos": 7200});
+        assert_eq!(subir_en(&carpeta, &comando)["ok"], true);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!en_curso().lock().unwrap().contains_key(id));
+        assert_eq!(salidas_automaticas_en(&carpeta)[0]
+            ["ultima_automatica"]["fecha"], fecha);
     }
 
     #[tokio::test]
