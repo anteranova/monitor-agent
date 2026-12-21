@@ -5,9 +5,12 @@
 // herramientas_programadas y la query en consultas_bd_programadas
 // (las credenciales, en recursos_bd). El centro nunca guarda nada
 // de ese contenido: en cada ciclo solo recibe el estado resumido
-// (nombre, tipo, ok/no ok, resumen sin destino, latencia y, en
-// HTTPS, días de certificado; en una query, su resultado acotado
-// para Estadísticas, como la salida de un script programado).
+// (nombre, tipo, ok/no ok, resumen sin destino, latencia, en
+// HTTPS días de certificado y la salida de la última ejecución
+// automática; en una query, su resultado acotado para
+// Estadísticas, como la salida de un script programado). La
+// última salida queda guardada en ultimo_resultado y se reenvía
+// en cada ciclo aunque la cadencia sea larga.
 //
 // Cadencia como los scripts programados: en cada ciclo (10 s) o
 // cada X segundos. El bucle principal llama a revisar_programadas
@@ -437,6 +440,10 @@ pub fn listar(bd: &rusqlite::Connection) -> Value {
 /// texto esperado, cabeceras) antes de que el resumen salga del
 /// agente, y lo recorta.
 fn sanear(valor: &str, config: &Value) -> String {
+    sanear_con_limite(valor, config, 300)
+}
+
+fn sanear_con_limite(valor: &str, config: &Value, max: usize) -> String {
     let mut limpio = valor.to_string();
     let destino = texto(config, "destino");
     if !destino.is_empty() {
@@ -456,17 +463,80 @@ fn sanear(valor: &str, config: &Value) -> String {
                 let valor = valor.trim();
                 if valor.len() >= 3 {
                     limpio = limpio.replace(valor, "…");
+                    // También cada parte larga (p. ej. el token de
+                    // «Bearer <token>») por si la salida lo trae solo.
+                    for parte in valor.split_whitespace() {
+                        if parte.len() >= 6 {
+                            limpio = limpio.replace(parte, "…");
+                        }
+                    }
                 }
             }
         }
     }
-    limpio.chars().take(300).collect()
+    limpio.chars().take(max).collect()
+}
+
+/// Salida de la última ejecución automática, como la de un
+/// script programado: se guarda en el agente (ultimo_resultado)
+/// y viaja en cada ciclo para su tarjeta en Estadísticas.
+/// Saneada de destino y de los valores de la configuración
+/// (cabeceras, texto esperado/enviado, SNI) y acotada.
+fn salida_herramienta(config: &Value, resultado: &Value,
+                      resumen: &str) -> String {
+    let tipo = texto(config, "tipo");
+    let campo = |clave: &str| resultado.get(clave)
+        .and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let salida = match tipo.as_str() {
+        "ping" => campo("salida"),
+        "webservice" => {
+            let cuerpo = campo("cuerpo");
+            if cuerpo.is_empty() { resumen.to_string() }
+            else { format!("{resumen}\n{cuerpo}") }
+        }
+        "https" => {
+            let mut lineas = vec![resumen.to_string()];
+            if let Some(tls) = resultado.get("version_tls")
+                .and_then(|v| v.as_str()) {
+                lineas.push(format!("TLS: {tls}"));
+            }
+            if let Some(cifrado) = resultado.get("cifrado")
+                .and_then(|v| v.as_str()) {
+                lineas.push(format!("Cifrado: {cifrado}"));
+            }
+            if let Some(codigo) = resultado.get("codigo_http")
+                .and_then(|v| v.as_i64()) {
+                lineas.push(format!("HTTP: {codigo}"));
+            }
+            if let Some(hsts) = resultado.get("hsts")
+                .and_then(|v| v.as_bool()) {
+                lineas.push(format!("HSTS: {}",
+                    if hsts { "sí" } else { "no" }));
+            }
+            lineas.join("\n")
+        }
+        "telnet" => {
+            let banner = campo("banner");
+            let respuesta = campo("respuesta");
+            match (banner.is_empty(), respuesta.is_empty()) {
+                (false, false) => format!("{banner}\n{respuesta}"),
+                (false, true) => banner,
+                (true, false) => respuesta,
+                (true, true) => resumen.to_string(),
+            }
+        }
+        _ => resumen.to_string(),
+    };
+    let salida = if salida.trim().is_empty() {
+        resultado.get("error").and_then(|v| v.as_str())
+            .unwrap_or(resumen).to_string()
+    } else { salida };
+    sanear_con_limite(&salida, config, 4000)
 }
 
 /// Estado resumido de una ejecución de herramienta: lo único que
 /// se guarda como último resultado y lo único que viaja al centro
-/// en el ciclo. Nunca cabeceras ni cuerpo de un webservice, ni
-/// banner/respuesta de telnet, ni la salida completa de ping.
+/// en el ciclo, incluida la salida de la última automática.
 fn resumir_herramienta(config: &Value, resultado: &Value) -> Value {
     let tipo = texto(config, "tipo");
     let mut ok = resultado.get("ok").and_then(|v| v.as_bool())
@@ -508,9 +578,11 @@ fn resumir_herramienta(config: &Value, resultado: &Value) -> Value {
             .unwrap_or_else(|| if ok { "Correcto".into() }
                               else { "Ha fallado".into() }),
     };
+    let salida = salida_herramienta(config, resultado, &resumen);
     json!({
         "ok": ok,
         "resumen": resumen,
+        "salida": salida,
         "error": resultado.get("error").and_then(|v| v.as_str())
             .map(|t| sanear(t, config)),
         "avisos": avisos,
@@ -586,6 +658,8 @@ fn estado_desde(bd: &rusqlite::Connection) -> Value {
                     "ultima_ejecucion": ultima,
                     "ok": ultimo.get("ok").cloned().unwrap_or(Value::Null),
                     "resumen": ultimo.get("resumen").cloned()
+                        .unwrap_or(Value::Null),
+                    "salida": ultimo.get("salida").cloned()
                         .unwrap_or(Value::Null),
                     "error": ultimo.get("error").cloned()
                         .unwrap_or(Value::Null),
@@ -887,7 +961,7 @@ mod pruebas {
             "error": "no se pudo conectar a https://secreto.example.com/api",
             "avisos": ["La respuesta no contiene «palabra-secreta»."],
             "cabeceras": [{ "nombre": "x", "valor": "token123" }],
-            "cuerpo": "cuerpo secreto",
+            "cuerpo": "cuerpo con token123 y palabra-secreta",
             "duracion_ms": 12,
             "ejecutado_en": "2026-12-21T20:00:00Z",
         });
@@ -896,7 +970,9 @@ mod pruebas {
         assert!(!texto.contains("secreto.example.com"), "{resumen}");
         assert!(!texto.contains("token123"), "{resumen}");
         assert!(!texto.contains("palabra-secreta"), "{resumen}");
-        assert!(!texto.contains("cuerpo secreto"), "{resumen}");
+        // La salida viaja, pero saneada de la configuración.
+        assert!(resumen["salida"].as_str().unwrap()
+            .contains("cuerpo con"), "{resumen}");
         assert_eq!(resumen["ok"], json!(false));
     }
 
@@ -983,6 +1059,9 @@ mod pruebas {
             .find(|i| i["clase"] == "herramienta").unwrap();
         assert_eq!(telnet["ok"], json!(false), "{telnet}");
         assert_eq!(telnet["resumen"], json!("No conecta"));
+        // La salida de la última automática viaja en el ciclo.
+        assert!(telnet["salida"].as_str()
+            .is_some_and(|t| !t.is_empty()), "{telnet}");
         assert!(!estado.to_string().contains("127.0.0.1"), "{estado}");
         let query = lista.iter()
             .find(|i| i["clase"] == "consulta_bd").unwrap();
