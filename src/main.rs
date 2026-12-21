@@ -6,6 +6,7 @@
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
 mod docker;
+mod pm2;
 mod herramientas;
 mod logs;
 mod ssh;
@@ -1923,6 +1924,52 @@ async fn procesar_comando(cfg: &Config,
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
+        Some("listar_procesos_pm2") => {
+            // Task: procesos de PM2, para elegir cuáles
+            // monitorizar al añadir/editar PM2.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = match pm2::listar() {
+                    Ok(lista) => serde_json::json!({"ok": true,
+                        "procesos": lista}),
+                    Err(error) => serde_json::json!({"ok": false,
+                        "error": error, "procesos": []}),
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("set_pm2_config") => {
+            // Task: guarda la selección de procesos en la
+            // configuración de la aplicación PM2 monitorizada.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let servicio_id = comando.get("servicio_id")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                let nombres: Vec<String> = comando.get("procesos")
+                    .and_then(|v| v.as_array())
+                    .map(|lista| lista.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+                        .take(500).collect())
+                    .unwrap_or_default();
+                let mut guardado = false;
+                if let Some(app) = aplicaciones_guardadas.iter_mut()
+                    .find(|a| a.id == servicio_id) {
+                    if !app.configuracion.is_object() {
+                        app.configuracion = serde_json::json!({});
+                    }
+                    app.configuracion["procesos_pm2"] =
+                        serde_json::json!(nombres);
+                    guardado = guardar_aplicacion(bd, app);
+                }
+                let resultado = if guardado {
+                    serde_json::json!({"ok": true, "procesos": nombres})
+                } else {
+                    serde_json::json!({"ok": false,
+                        "error": "No se encontró la aplicación PM2 monitorizada en el agente."})
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
         Some("listar_monitorizados") => {
             // Task: la lista de servicios/aplicaciones que vive en
             // este agente, con los alias locales.
@@ -2480,6 +2527,11 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     // para que el centro detecte caídas y alerte a los 5 minutos.
     if let Some(estado_docker) = docker::estado_para_centro(aplicaciones_guardadas) {
         cuerpo["contenedores_docker"] = estado_docker;
+    }
+    // Procesos PM2 seleccionados: su estado en cada ciclo para
+    // que el centro detecte caídas y alerte a los 5 minutos.
+    if let Some(estado_pm2) = pm2::estado_para_centro(aplicaciones_guardadas) {
+        cuerpo["procesos_pm2"] = estado_pm2;
     }
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
