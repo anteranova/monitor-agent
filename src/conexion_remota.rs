@@ -1092,10 +1092,16 @@ mod rdp {
             }
 
             // Imagen: rectángulo sucio unido, RGBA comprimido con
-            // gzip, como máximo ~20 envíos por segundo.
+            // gzip, como máximo ~20 envíos por segundo. Viaja en
+            // bandas horizontales: una trama completa 1920x1080 de
+            // una foto (login de Windows) supera, tras gzip y el
+            // doble base64 del canal cifrado, el límite de mensaje
+            // del centro (2 MB), que la descartaba en silencio y la
+            // pantalla nacía con zonas negras que solo se pintaban
+            // al mover el ratón (rectángulos pequeños).
             if sucio.is_some() && ultimo_envio.elapsed() >= Duration::from_millis(50) {
                 let rect = sucio.take().unwrap();
-                if let Some(mensaje) = mensaje_imagen(&imagen, &rect) {
+                for mensaje in mensajes_imagen(&imagen, &rect) {
                     emisor.enviar(mensaje);
                 }
                 ultimo_envio = Instant::now();
@@ -1177,28 +1183,56 @@ mod rdp {
         }
     }
 
-    fn mensaje_imagen(imagen: &DecodedImage, rect: &InclusiveRectangle) -> Option<Value> {
+    /// Tope de RGBA sin comprimir por banda. Tras gzip (en el peor
+    /// caso, foto, apenas comprime) y el doble base64 (datos y
+    /// paquete cifrado) cada mensaje queda muy por debajo del
+    /// límite de 2 MB del centro.
+    const MAX_RGBA_POR_BANDA: usize = 384 * 1024;
+
+    fn mensajes_imagen(imagen: &DecodedImage, rect: &InclusiveRectangle) -> Vec<Value> {
         let ancho = (rect.right - rect.left + 1) as usize;
         let alto = (rect.bottom - rect.top + 1) as usize;
         let paso = imagen.stride();
         let datos = imagen.data();
-        let mut rgba = Vec::with_capacity(ancho * alto * 4);
-        for fila in 0..alto {
-            let inicio = (rect.top as usize + fila) * paso + rect.left as usize * 4;
-            rgba.extend_from_slice(datos.get(inicio..inicio + ancho * 4)?);
+        let filas_por_banda = (MAX_RGBA_POR_BANDA / (ancho * 4)).max(1);
+        let mut mensajes = Vec::new();
+        let mut fila = 0;
+        while fila < alto {
+            let filas = filas_por_banda.min(alto - fila);
+            let mut rgba = Vec::with_capacity(ancho * filas * 4);
+            let mut completa = true;
+            for f in 0..filas {
+                let inicio = (rect.top as usize + fila + f) * paso + rect.left as usize * 4;
+                match datos.get(inicio..inicio + ancho * 4) {
+                    Some(trozo) => rgba.extend_from_slice(trozo),
+                    None => {
+                        completa = false;
+                        break;
+                    }
+                }
+            }
+            if !completa {
+                break;
+            }
+            let mut codificador =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            if codificador.write_all(&rgba).is_err() {
+                break;
+            }
+            let Ok(comprimido) = codificador.finish() else {
+                break;
+            };
+            mensajes.push(json!({
+                "tipo": "imagen",
+                "x": rect.left,
+                "y": rect.top as usize + fila,
+                "ancho": ancho,
+                "alto": filas,
+                "datos": b64(&comprimido),
+            }));
+            fila += filas;
         }
-        let mut codificador =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        codificador.write_all(&rgba).ok()?;
-        let comprimido = codificador.finish().ok()?;
-        Some(json!({
-            "tipo": "imagen",
-            "x": rect.left,
-            "y": rect.top,
-            "ancho": ancho,
-            "alto": alto,
-            "datos": b64(&comprimido),
-        }))
+        mensajes
     }
 
     fn operaciones_de(mensaje: &Value) -> Option<Vec<Operation>> {
@@ -1375,6 +1409,41 @@ mod rdp {
     fn _usa_read(flujo: &mut FlujoTls) {
         let mut buf = [0u8; 1];
         let _ = flujo.read(&mut buf);
+    }
+
+    #[cfg(test)]
+    mod pruebas_rdp {
+        use super::*;
+
+        #[test]
+        fn trama_completa_viaja_en_bandas_bajo_el_limite() {
+            // Una foto de login apenas comprime con gzip: una sola
+            // trama superaría los 2 MB del centro tras el doble
+            // base64 y se descartaría. Las bandas se cortan por
+            // tamaño sin comprimir, así que el contenido da igual.
+            let imagen = DecodedImage::new(PixelFormat::RgbA32, 1920, 1080);
+            let rect = InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 1919,
+                bottom: 1079,
+            };
+            let mensajes = mensajes_imagen(&imagen, &rect);
+            assert!(mensajes.len() > 1);
+            let mut y = 0;
+            for mensaje in &mensajes {
+                assert_eq!(mensaje["y"].as_u64().unwrap(), y);
+                y += mensaje["alto"].as_u64().unwrap();
+                // RGBA por banda bajo el tope: ni sin comprimir
+                // superaría el límite tras el doble base64.
+                let rgba = mensaje["ancho"].as_u64().unwrap()
+                    * mensaje["alto"].as_u64().unwrap()
+                    * 4;
+                assert!(rgba <= MAX_RGBA_POR_BANDA as u64);
+                assert!(rgba * 16 / 9 < 2 * 1024 * 1024);
+            }
+            assert_eq!(y, 1080);
+        }
     }
 }
 
