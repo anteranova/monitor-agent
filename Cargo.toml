@@ -1,6 +1,6 @@
 [package]
 name = "farant-agent"
-version = "0.7.33"
+version = "0.7.34"
 edition = "2021"
 
 [dependencies]
@@ -47,7 +47,7 @@ russh = { version = "0.54", default-features = false, features = ["ring", "rsa",
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
 # Cliente RDP (IronRDP) para la conexión remota en Windows.
-ironrdp = { version = "0.13", features = ["connector", "session", "graphics", "input"] }
+ironrdp = { version = "0.13", features = ["connector", "session", "graphics", "input", "core", "dvc", "displaycontrol"] }
 ironrdp-blocking = "0.7"
 sspi = { version = "0.16", features = ["network_client"] }
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }

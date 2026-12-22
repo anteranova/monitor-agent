@@ -708,7 +708,13 @@ mod rdp {
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
 
-    use ironrdp::connector::{self, ClientConnector, ConnectionResult, Credentials};
+    use ironrdp::connector::connection_activation::{
+        ConnectionActivationSequence, ConnectionActivationState,
+    };
+    use ironrdp::connector::{self, ClientConnector, ConnectionResult, Credentials, Sequence as _};
+    use ironrdp::core::WriteBuf;
+    use ironrdp::displaycontrol::client::DisplayControlClient;
+    use ironrdp::dvc::DrdynvcClient;
     use ironrdp::graphics::image_processing::PixelFormat;
     use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
     use ironrdp::pdu::gcc::KeyboardType;
@@ -729,8 +735,10 @@ mod rdp {
         // dentro de la sesión (login gráfico). Sin login automático
         // y sin que Farant vea ni guarde ninguna contraseña.
         let inicio = esperar_inicio(&mut rx).await?;
-        let ancho = (numero(&inicio, "ancho", 1280).clamp(800, 1920) / 2 * 2) as u16;
-        let alto = (numero(&inicio, "alto", 800).clamp(600, 1200) / 2 * 2) as u16;
+        // Por defecto 1920x1080; la web puede pedir otra al conectar
+        // y cambiarla en caliente desde la botonera (hasta 2560x1440).
+        let ancho = (numero(&inicio, "ancho", 1920).clamp(800, 2560) / 2 * 2) as u16;
+        let alto = (numero(&inicio, "alto", 1080).clamp(600, 1440) / 2 * 2) as u16;
 
         // Puente async -> hilo bloqueante de IronRDP.
         let (tx_entrada, rx_entrada) = std::sync::mpsc::channel::<Value>();
@@ -847,7 +855,13 @@ mod rdp {
             .map_err(|_| "Error de red RDP.".to_string())?;
 
         let mut enmarcado = ironrdp_blocking::Framed::new(tcp);
-        let mut conector = ClientConnector::new(config, direccion_local);
+        // Canal dinámico DisplayControl: es lo que permite cambiar
+        // la resolución en caliente desde la botonera de la web.
+        // Sin él, encode_resize no tiene canal y no hace nada.
+        let mut conector = ClientConnector::new(config, direccion_local).with_static_channel(
+            DrdynvcClient::new()
+                .with_dynamic_channel(DisplayControlClient::new(|_capacidades| Ok(Vec::new()))),
+        );
         let debe_actualizar = ironrdp_blocking::connect_begin(&mut enmarcado, &mut conector)
             .map_err(|e| {
                 eprintln!("RDP: negociación inicial rechazada: {e}");
@@ -903,8 +917,19 @@ mod rdp {
 
         let inicio = Instant::now();
         let mut ultima_actividad = Instant::now();
-        let mut sucio: Option<InclusiveRectangle> = None;
+        // Primera trama completa: el canvas de la web nace con la
+        // imagen entera; después solo viajan los rectángulos sucios.
+        let mut sucio: Option<InclusiveRectangle> = Some(InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: ancho_real - 1,
+            bottom: alto_real - 1,
+        });
         let mut ultimo_envio = Instant::now();
+        // Resolución pedida desde la web y aún no enviada porque el
+        // canal DisplayControl todavía no estaba conectado.
+        let mut resolucion_pendiente: Option<(u32, u32)> = None;
+        let mut ultimo_intento_resolucion = Instant::now();
 
         loop {
             if inicio.elapsed() > DURACION_MAX {
@@ -929,6 +954,16 @@ mod rdp {
                         ultima_actividad = Instant::now();
                         if mensaje.get("tipo").and_then(|v| v.as_str()) == Some("cerrar") {
                             return Ok(());
+                        }
+                        if mensaje.get("tipo").and_then(|v| v.as_str()) == Some("resolucion") {
+                            let ancho = (numero(&mensaje, "ancho", 1920).clamp(800, 2560) / 2 * 2) as u32;
+                            let alto = (numero(&mensaje, "alto", 1080).clamp(600, 1440) / 2 * 2) as u32;
+                            if ancho != imagen.width() as u32 || alto != imagen.height() as u32 {
+                                resolucion_pendiente = Some((ancho, alto));
+                                ultimo_intento_resolucion =
+                                    Instant::now() - Duration::from_secs(2);
+                            }
+                            continue;
                         }
                         if let Some(operaciones) = operaciones_de(&mensaje) {
                             let eventos = entrada.apply(operaciones);
@@ -956,6 +991,34 @@ mod rdp {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+
+            // Resolución pedida: se manda por el canal DisplayControl
+            // en cuanto esté conectado (suele estarlo enseguida; si
+            // el usuario pulsa nada más entrar, se reintenta).
+            if let Some((ancho, alto)) = resolucion_pendiente {
+                if ultimo_intento_resolucion.elapsed() >= Duration::from_secs(1) {
+                    ultimo_intento_resolucion = Instant::now();
+                    match etapa.encode_resize(ancho, alto, None, None) {
+                        Some(Ok(trama)) => {
+                            enmarcado.write_all(&trama).map_err(|_| {
+                                "Se cortó la conexión de Escritorio remoto.".to_string()
+                            })?;
+                            resolucion_pendiente = None;
+                            // Windows responde con DeactivateAll y la
+                            // reactivación de abajo aplica el tamaño.
+                        }
+                        Some(Err(e)) => {
+                            eprintln!("RDP: no se pudo pedir el cambio de resolución: {e}");
+                            resolucion_pendiente = None;
+                            emisor.enviar(json!({
+                                "tipo": "aviso",
+                                "mensaje": "No se pudo cambiar la resolución; sigue la actual."
+                            }));
+                        }
+                        None => {}
+                    }
                 }
             }
 
@@ -992,12 +1055,31 @@ mod rdp {
                                 sucio = Some(unir(sucio, rect));
                             }
                             ActiveStageOutput::Terminate(_) => return Ok(()),
-                            ActiveStageOutput::DeactivateAll(_) => {
-                                return Err(
-                                    "Windows pidió reactivar la sesión; \
-                                     vuelve a conectar."
-                                        .into(),
+                            ActiveStageOutput::DeactivateAll(secuencia) => {
+                                // Cambio de resolución (o reactivación
+                                // pedida por Windows): se completa la
+                                // secuencia y la sesión sigue con el
+                                // tamaño nuevo, sin reconectar.
+                                let (ancho_nuevo, alto_nuevo) =
+                                    reactivar(&mut enmarcado, *secuencia)?;
+                                imagen = DecodedImage::new(
+                                    PixelFormat::RgbA32,
+                                    ancho_nuevo,
+                                    alto_nuevo,
                                 );
+                                // Trama completa al nuevo tamaño.
+                                sucio = Some(InclusiveRectangle {
+                                    left: 0,
+                                    top: 0,
+                                    right: ancho_nuevo - 1,
+                                    bottom: alto_nuevo - 1,
+                                });
+                                ultima_actividad = Instant::now();
+                                emisor.enviar(json!({
+                                    "tipo": "resolucion",
+                                    "ancho": ancho_nuevo,
+                                    "alto": alto_nuevo,
+                                }));
                             }
                             _ => {}
                         }
@@ -1020,6 +1102,67 @@ mod rdp {
             }
         }
         Ok(())
+    }
+
+    /// Completa la secuencia de desactivación-reactivación que
+    /// Windows abre al cambiar la resolución: lee las PDUs de
+    /// capacidades/finalización, responde y devuelve el tamaño de
+    /// escritorio negociado. Las tramas que no sean de la secuencia
+    /// (gráficos en vuelo) se descartan al leer por hint; el
+    /// servidor repinta todo al reactivar.
+    fn reactivar(
+        enmarcado: &mut Enmarcado,
+        mut secuencia: ConnectionActivationSequence,
+    ) -> Result<(u16, u16), String> {
+        // La reactivación puede tardar más que el timeout corto de
+        // la sesión activa, igual que la negociación inicial.
+        enmarcado
+            .get_inner_mut()
+            .0
+            .sock
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .ok();
+        let resultado = (|| {
+            let mut buf = WriteBuf::new();
+            loop {
+                buf.clear();
+                let escrito = match secuencia.next_pdu_hint() {
+                    Some(hint) => {
+                        let pdu = enmarcado.read_by_hint(hint).map_err(|e| {
+                            eprintln!("RDP: reactivación, lectura fallida: {e}");
+                            "Se interrumpió la sesión de Escritorio remoto; \
+                             vuelve a conectar."
+                                .to_string()
+                        })?;
+                        secuencia.step(&pdu, &mut buf)
+                    }
+                    None => secuencia.step_no_input(&mut buf),
+                }
+                .map_err(|e| {
+                    eprintln!("RDP: reactivación fallida: {e}");
+                    "Se interrumpió la sesión de Escritorio remoto; \
+                     vuelve a conectar."
+                        .to_string()
+                })?;
+                if let Some(longitud) = escrito.size() {
+                    enmarcado.write_all(&buf[..longitud]).map_err(|_| {
+                        "Se cortó la conexión de Escritorio remoto.".to_string()
+                    })?;
+                }
+                if let ConnectionActivationState::Finalized { desktop_size, .. } =
+                    secuencia.state
+                {
+                    return Ok((desktop_size.width, desktop_size.height));
+                }
+            }
+        })();
+        enmarcado
+            .get_inner_mut()
+            .0
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .ok();
+        resultado
     }
 
     fn unir(actual: Option<InclusiveRectangle>, nuevo: InclusiveRectangle) -> InclusiveRectangle {

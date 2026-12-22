@@ -980,7 +980,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "farant-agent"
-version = "0.7.33"
+version = "0.7.34"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1602,6 +1602,8 @@ checksum = "e0652df92d1e6a45455cd55ee37c192b999c4de2d03c997efc561c46847b7dfc"
 dependencies = [
  "ironrdp-connector",
  "ironrdp-core",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
