@@ -6,6 +6,7 @@
 // El histórico se guarda en un SQLite local. Windows y Linux.
 mod bd;
 mod comprobaciones;
+mod conexion_remota;
 mod docker;
 mod pm2;
 mod herramientas;
@@ -2355,6 +2356,11 @@ async fn procesar_comando(cfg: &Config,
                         "resultado": resultado}));
                 });
             }
+        }
+        Some("conexion_remota") => {
+            // Conexión remota SSH/RDP: sesión larga en su propia
+            // tarea, sin bloquear la monitorización.
+            conexion_remota::procesar(comando, salida);
         }
         Some("ejecutar_herramienta") => {
             // Task: herramienta de diagnóstico manual (ping,

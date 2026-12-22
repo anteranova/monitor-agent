@@ -1,6 +1,6 @@
 [package]
 name = "farant-agent"
-version = "0.7.28"
+version = "0.7.29"
 edition = "2021"
 
 [dependencies]
@@ -31,12 +31,28 @@ postgres = "0.19"
 mysql = { version = "28", default-features = false, features = ["default-rust", "client_ed25519", "client_parsec"] }
 tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+# Conexión remota SSH/RDP (src/conexion_remota.rs): canal cifrado
+# extremo a extremo navegador-agente (ECDH P-256 + HKDF + AES-GCM).
+base64 = "0.22"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "arithmetic", "std"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Cliente SSH para la conexión remota en Linux (ring, sin aws-lc).
+russh = { version = "0.54", default-features = false, features = ["ring", "rsa", "flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
+# Cliente RDP (IronRDP) para la conexión remota en Windows.
+ironrdp = { version = "0.13", features = ["connector", "session", "graphics", "input"] }
+ironrdp-blocking = "0.7"
+sspi = { version = "0.16", features = ["network_client"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# sspi 0.16.1 no compila con picky-krb >= 0.11.1 (deriva de deps).
+picky-krb = "=0.11.0"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-manifest = "1"
