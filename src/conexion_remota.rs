@@ -959,14 +959,24 @@ mod rdp {
             match enmarcado.read_pdu() {
                 Ok((accion, carga)) => {
                     ultima_actividad = Instant::now();
-                    let salidas = etapa
-                        .process(&mut imagen, accion, &carga)
-                        .map_err(|e| {
+                    // Un PDU que IronRDP no maneja (p. ej. un Update
+                    // slow-path) no debe matar la sesión: se ignora
+                    // y se sigue con las tramas fastpath.
+                    let salidas = match etapa.process(&mut imagen, accion, &carga) {
+                        Ok(salidas) => salidas,
+                        Err(e) if e.to_string().contains("unhandled PDU") => {
+                            eprintln!("RDP: PDU no manejado ignorado: {e}");
+                            Vec::new()
+                        }
+                        Err(e) => {
                             eprintln!("RDP: error en la sesión: {e}");
-                            "Se interrumpió la sesión de Escritorio remoto; \
-                             vuelve a conectar."
-                                .to_string()
-                        })?;
+                            return Err(
+                                "Se interrumpió la sesión de Escritorio remoto; \
+                                 vuelve a conectar."
+                                    .into(),
+                            );
+                        }
+                    };
                     for salida in salidas {
                         match salida {
                             ActiveStageOutput::ResponseFrame(trama) => {
@@ -1105,8 +1115,19 @@ mod rdp {
     /// acepta pero su huella SHA-256 se enseña en la web. La
     /// conexión es a 127.0.0.1, dentro de la propia máquina.
     fn subir_tls(flujo: TcpStream) -> Result<(FlujoTls, Vec<u8>, String), String> {
-        let mut config = rustls::ClientConfig::builder()
-            .dangerous()
+        // Proveedor explícito (ring), como en el diagnóstico HTTPS:
+        // con builder() a secas, rustls entra en panic porque en el
+        // binario conviven las features ring y aws-lc-rs (esta última
+        // la arrastran sspi/reqwest) y no puede elegir proveedor por
+        // defecto. Ese panic era el «se interrumpió» al conectar.
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| {
+            "No se pudo establecer la conexión segura con Escritorio remoto.".to_string()
+        })?
+        .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(
                 verificador::SinVerificacionCa,
             ))
