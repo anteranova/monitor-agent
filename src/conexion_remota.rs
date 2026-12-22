@@ -745,16 +745,41 @@ mod rdp {
         });
 
         let emisor_hilo = emisor.clone();
-        let resultado = tokio::task::spawn_blocking(move || {
-            bucle_rdp(
-                ancho,
-                alto,
-                rx_entrada,
-                &emisor_hilo,
-            )
-        })
-        .await
-        .map_err(|_| "La sesión RDP se interrumpió.".to_string())?;
+        // Hilo propio con pila amplia: IronRDP/sspi anidan mucho y
+        // la pila por defecto de spawn_blocking se quedaba corta
+        // (la sesión moría nada más conectar). Y catch_unwind para
+        // que un panic de la librería no mate la sesión sin
+        // explicación: se registra el motivo y se avisa en claro.
+        let (tx_resultado, rx_resultado) = tokio::sync::oneshot::channel();
+        let hilo = std::thread::Builder::new()
+            .name("farant-rdp".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    bucle_rdp(ancho, alto, rx_entrada, &emisor_hilo)
+                }));
+                let resultado = match resultado {
+                    Ok(r) => r,
+                    Err(panico) => {
+                        let motivo = panico
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panico.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "sin detalle".into());
+                        eprintln!("RDP: panic en la sesión: {motivo}");
+                        Err("La sesión de Escritorio remoto se interrumpió; \
+                             vuelve a intentarlo."
+                            .to_string())
+                    }
+                };
+                let _ = tx_resultado.send(resultado);
+            });
+        if hilo.is_err() {
+            return Err("No se pudo iniciar la sesión de Escritorio remoto.".into());
+        }
+        let resultado = rx_resultado
+            .await
+            .map_err(|_| "La sesión de Escritorio remoto se interrumpió.".to_string())?;
         puente.abort();
         resultado
     }
