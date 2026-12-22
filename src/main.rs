@@ -1137,7 +1137,200 @@ fn listar_servicios_sistema() -> serde_json::Value {
             "pid": campos.get("MainPID").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
         }));
     }
+    // Un servicio parado y deshabilitado (arranque manual) deja de
+    // estar cargado y desaparece de `show --all`: sin esto, al parar
+    // una aplicación desde Farant se perdería su servicio y ya no se
+    // podría arrancar. Se completa con los ficheros de unidad
+    // instalados que no estén en la lista, como parados. Fuera
+    // plantillas (nombre@.service) y alias (su destino ya va).
+    if let Ok(salida) = std::process::Command::new("systemctl")
+        .args(["list-unit-files", "--type=service", "--no-legend",
+               "--no-pager"])
+        .output() {
+        if salida.status.success() {
+            let texto = String::from_utf8_lossy(&salida.stdout);
+            for linea in texto.lines() {
+                let mut partes = linea.split_whitespace();
+                let (Some(unidad), Some(estado_fichero)) =
+                    (partes.next(), partes.next()) else { continue };
+                if unidad.contains("@.") || estado_fichero == "alias" {
+                    continue;
+                }
+                let nombre = unidad.strip_suffix(".service")
+                    .unwrap_or(unidad).to_string();
+                if lista.iter().any(|sv| sv.get("nombre")
+                    .and_then(|v| v.as_str()) == Some(nombre.as_str())) {
+                    continue;
+                }
+                lista.push(serde_json::json!({
+                    "nombre": nombre,
+                    "nombre_visible": "",
+                    "estado": "parado",
+                    "estado_original": "inactive/dead",
+                    "tipo_inicio": tipo_inicio_normalizado(estado_fichero),
+                    "pid": 0,
+                }));
+            }
+        }
+    }
     serde_json::Value::Array(lista)
+}
+
+/// ¿El nombre es un servicio que el agente puede tocar? El centro ya
+/// deriva el nombre de la correlación con la aplicación monitorizada
+/// (el usuario no lo escribe), pero el agente revalida: sin caracteres
+/// de shell/PowerShell y nunca el propio agente de Farant (pararse a
+/// sí mismo dejaría el servidor sin monitorizar y sin vuelta atrás).
+fn nombre_servicio_controlable(nombre: &str) -> bool {
+    let nombre = nombre.trim();
+    if nombre.is_empty() || nombre.chars().count() > 128 { return false; }
+    if !nombre.chars().all(|c| c.is_alphanumeric()
+        || matches!(c, '.' | '_' | '-' | '$' | '@' | ':' | ' ')) {
+        return false;
+    }
+    let bajo = nombre.to_lowercase();
+    !(bajo.starts_with("farantagent") || bajo.starts_with("farant-agent")
+        || bajo == "farant")
+}
+
+/// Ejecuta un comando esperando como mucho `segundos`; si se pasa, lo
+/// mata y devuelve error. La salida se acota: es para enseñar el
+/// motivo si el sistema rechaza la acción, no un log.
+fn ejecutar_con_limite(mut comando: std::process::Command, segundos: u64)
+    -> Result<(bool, String), String> {
+    comando.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut hijo = comando.spawn()
+        .map_err(|e| format!("no se pudo ejecutar el comando del sistema: {e}"))?;
+    let inicio = std::time::Instant::now();
+    loop {
+        match hijo.try_wait() {
+            Ok(Some(estado)) => {
+                let salida = hijo.wait_with_output()
+                    .map_err(|e| format!("no se pudo leer la salida: {e}"))?;
+                let mut texto = String::from_utf8_lossy(&salida.stderr).trim().to_string();
+                if texto.is_empty() {
+                    texto = String::from_utf8_lossy(&salida.stdout).trim().to_string();
+                }
+                return Ok((estado.success(),
+                           texto.chars().take(500).collect()));
+            }
+            Ok(None) => {
+                if inicio.elapsed().as_secs() >= segundos {
+                    let _ = hijo.kill();
+                    let _ = hijo.wait();
+                    return Err(format!(
+                        "el sistema no ha terminado la acción en {segundos} segundos; comprueba el estado del servicio"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(format!("no se pudo esperar al comando: {e}")),
+        }
+    }
+}
+
+/// Parar, arrancar o reiniciar un servicio del sistema operativo.
+/// Antes de tocar nada se comprueba que el servicio existe con ese
+/// nombre exacto y que su estado permite la acción (no se arranca lo
+/// que ya corre ni se para lo que ya está parado). Windows usa
+/// Stop/Start/Restart-Service con -Force (los servicios dependientes
+/// se paran también, como hace systemctl en Linux con las unidades
+/// que dependen de la parada). Devuelve {ok, estado} o {ok:false,
+/// error} en claro para la interfaz.
+fn accion_servicio_sistema(nombre: &str, accion: &str) -> serde_json::Value {
+    let nombre = nombre.trim();
+    if !matches!(accion, "parar" | "arrancar" | "reiniciar") {
+        return serde_json::json!({"ok": false, "error": "Acción no válida."});
+    }
+    if !nombre_servicio_controlable(nombre) {
+        return serde_json::json!({"ok": false,
+            "error": "Ese servicio no se puede controlar desde Farant."});
+    }
+    let lista = listar_servicios_sistema();
+    let actual = lista.as_array().and_then(|servicios| servicios.iter().find(|sv| {
+        sv.get("nombre").and_then(|v| v.as_str())
+            .map(|n| n.eq_ignore_ascii_case(nombre)).unwrap_or(false)
+    }));
+    let Some(actual) = actual else {
+        return serde_json::json!({"ok": false, "error": format!(
+            "El servicio «{nombre}» ya no existe en este servidor.")});
+    };
+    let estado = actual.get("estado").and_then(|v| v.as_str()).unwrap_or("");
+    let permitido = match accion {
+        "parar" => matches!(estado, "corriendo" | "pausado"),
+        "arrancar" => estado == "parado",
+        _ => matches!(estado, "corriendo" | "parado" | "pausado"),
+    };
+    if !permitido {
+        return serde_json::json!({"ok": false, "error": format!(
+            "El servicio «{nombre}» está {estado} y no se puede {} ahora.",
+            match accion { "parar" => "parar", "arrancar" => "arrancar",
+                           _ => "reiniciar" })});
+    }
+    println!("Acción sobre el servicio «{nombre}»: {accion} (estaba {estado}).");
+    let resultado = ejecutar_accion_servicio(nombre, accion);
+    match resultado {
+        Ok(()) => {
+            // Estado real tras la acción, releído del sistema.
+            let lista = listar_servicios_sistema();
+            let nuevo = lista.as_array().and_then(|servicios| servicios.iter().find(|sv| {
+                sv.get("nombre").and_then(|v| v.as_str())
+                    .map(|n| n.eq_ignore_ascii_case(nombre)).unwrap_or(false)
+            })).and_then(|sv| sv.get("estado").and_then(|v| v.as_str()))
+                .unwrap_or("desconocido").to_string();
+            serde_json::json!({"ok": true, "estado": nuevo})
+        }
+        Err(error) => serde_json::json!({"ok": false, "error": error}),
+    }
+}
+
+#[cfg(windows)]
+fn ejecutar_accion_servicio(nombre: &str, accion: &str) -> Result<(), String> {
+    let cmdlet = match accion {
+        "parar" => "Stop-Service",
+        "arrancar" => "Start-Service",
+        _ => "Restart-Service",
+    };
+    // El nombre ya pasó la validación (sin comillas); aun así se
+    // escapa la comilla simple por si acaso.
+    let escapado = nombre.replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; try {{ {cmdlet} -Name '{escapado}' -Force }} \
+         catch {{ Write-Error $_.Exception.Message; exit 1 }}");
+    let mut comando = std::process::Command::new("powershell.exe");
+    comando.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let (ok, texto) = ejecutar_con_limite(comando, 60)?;
+    if ok { Ok(()) } else {
+        Err(if texto.is_empty() {
+            format!("Windows ha rechazado {} el servicio «{nombre}».",
+                    match accion { "parar" => "parar", "arrancar" => "arrancar",
+                                   _ => "reiniciar" })
+        } else { texto })
+    }
+}
+
+#[cfg(not(windows))]
+fn ejecutar_accion_servicio(nombre: &str, accion: &str) -> Result<(), String> {
+    let verbo = match accion {
+        "parar" => "stop",
+        "arrancar" => "start",
+        _ => "restart",
+    };
+    let unidad = if nombre.ends_with(".service") {
+        nombre.to_string()
+    } else {
+        format!("{nombre}.service")
+    };
+    let mut comando = std::process::Command::new("systemctl");
+    comando.args([verbo, "--", &unidad]);
+    let (ok, texto) = ejecutar_con_limite(comando, 60)?;
+    if ok { Ok(()) } else {
+        Err(if texto.is_empty() {
+            format!("systemctl ha rechazado {} el servicio «{nombre}».",
+                    match accion { "parar" => "parar", "arrancar" => "arrancar",
+                                   _ => "reiniciar" })
+        } else { texto })
+    }
 }
 
 fn coincide(sv: &ServicioMonitorizado, nombre: &str, exe: &str, usuario: &str) -> bool {
@@ -1850,6 +2043,25 @@ async fn procesar_comando(cfg: &Config,
                 println!("Task list_services {task_id}: respondiendo con {} servicios en {} ms.",
                     servicios.as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis());
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": servicios}));
+            }
+        }
+        Some("accion_servicio") => {
+            // Task: parar/arrancar/reiniciar el servicio del sistema
+            // de una aplicación monitorizada. En segundo plano: un
+            // reinicio puede tardar y no debe bloquear el ciclo.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let nombre = comando.get("nombre").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let accion = comando.get("accion").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let salida = salida.clone();
+                tokio::task::spawn_blocking(move || {
+                    let resultado = accion_servicio_sistema(&nombre, &accion);
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
             }
         }
         Some("monitoring_history") => {
@@ -2693,6 +2905,62 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     cuerpo["comprobaciones"] = comprobaciones::estado_para_centro();
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
+    }
+}
+
+#[cfg(test)]
+mod pruebas_accion_servicio {
+    use super::*;
+
+    #[test]
+    fn nombres_de_servicio_validos_e_invalidos() {
+        for valido in ["nginx", "postgresql-x64-16", "MSSQL$INSTANCIA",
+                       "postgresql@16-main", "W3SVC", "FileZilla Server",
+                       "com.docker.service", "php8.2-fpm"] {
+            assert!(nombre_servicio_controlable(valido), "{valido}");
+        }
+        for invalido in ["", "nginx; rm -rf /", "a'b", "a\"b", "a|b",
+                         "a$(b)", "a`b`", "a/b", "a\\b", "a\nb"] {
+            assert!(!nombre_servicio_controlable(invalido), "{invalido:?}");
+        }
+    }
+
+    #[test]
+    fn el_propio_agente_no_se_puede_parar() {
+        for propio in ["FarantAgent-0.7.38", "farantagent", "farant-agent",
+                       "farant-agent-0.7.38", "Farant"] {
+            assert!(!nombre_servicio_controlable(propio), "{propio}");
+        }
+        let r = accion_servicio_sistema("FarantAgent-0.7.38", "parar");
+        assert_eq!(r["ok"], false);
+    }
+
+    // Prueba real contra systemd: crear antes una unidad desechable
+    // farant-prueba-accion.service (ExecStart=/bin/sleep infinity),
+    // arrancarla y correr con --ignored. Verificado el 2026-12-22:
+    // parar/arrancar/reiniciar y el rechazo de parar lo ya parado.
+    #[test]
+    #[ignore]
+    fn prueba_real_systemd() {
+        let r = accion_servicio_sistema("farant-prueba-accion", "parar");
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["estado"], "parado");
+        // Parar lo parado se rechaza.
+        assert_eq!(accion_servicio_sistema("farant-prueba-accion", "parar")["ok"], false);
+        let r = accion_servicio_sistema("farant-prueba-accion", "arrancar");
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["estado"], "corriendo");
+        let r = accion_servicio_sistema("farant-prueba-accion", "reiniciar");
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["estado"], "corriendo");
+    }
+
+    #[test]
+    fn accion_desconocida_y_servicio_inexistente() {
+        assert_eq!(accion_servicio_sistema("nginx", "matar")["ok"], false);
+        let r = accion_servicio_sistema("servicio-que-no-existe-farant", "parar");
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("ya no existe"));
     }
 }
 
