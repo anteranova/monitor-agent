@@ -805,8 +805,13 @@ mod rdp {
              ¿Está activado en Windows?"
                 .to_string()
         })?;
-        tcp.set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(|_| "Error de red RDP.".to_string())?;
+        // Durante la negociación inicial Windows puede tardar más
+        // de 100 ms en responder (p. ej. justo tras activar RDP):
+        // con el timeout corto de la sesión activa, la primera
+        // lectura vencía y la conexión se rechazaba. Timeout
+        // amplio hasta conectar; el corto se pone después.
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))
+            .map_err(|_| "No se pudo preparar la conexión con Escritorio remoto.".to_string())?;
         tcp.set_nodelay(true).ok();
         let direccion_local = tcp
             .local_addr()
@@ -815,7 +820,13 @@ mod rdp {
         let mut enmarcado = ironrdp_blocking::Framed::new(tcp);
         let mut conector = ClientConnector::new(config, direccion_local);
         let debe_actualizar = ironrdp_blocking::connect_begin(&mut enmarcado, &mut conector)
-            .map_err(|e| format!("El servidor RDP rechazó la conexión: {e}"))?;
+            .map_err(|e| {
+                eprintln!("RDP: negociación inicial rechazada: {e}");
+                "Windows no aceptó la conexión de Escritorio remoto. \
+                 Comprueba que está activado en Configuración > Sistema > \
+                 Escritorio remoto y vuelve a intentarlo."
+                    .to_string()
+            })?;
         let flujo_inicial = enmarcado.into_inner_no_leftover();
         let (flujo_tls, clave_publica_servidor, huella_cert) = subir_tls(flujo_inicial)?;
         let actualizado = ironrdp_blocking::mark_as_upgraded(debe_actualizar, &mut conector);
@@ -831,10 +842,22 @@ mod rdp {
             None,
         )
         .map_err(|e| {
-            format!(
-                "No se pudo completar la conexión RDP. Si Windows exige                  autenticación a nivel de red (NLA), desactívala en                  Propiedades del sistema > Acceso remoto para poder                  conectar directamente. Detalle: {e}"
-            )
+            eprintln!("RDP: no se pudo completar la conexión: {e}");
+            "No se pudo completar la conexión de Escritorio remoto. \
+             Si Windows pide autenticación a nivel de red (NLA), \
+             desactívala en Propiedades del sistema > Acceso remoto \
+             para poder conectar directamente."
+                .to_string()
         })?;
+
+        // Ya conectado: timeout corto para que el bucle pueda
+        // atender la entrada del navegador entre tramas.
+        enmarcado
+            .get_inner_mut()
+            .0
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .ok();
 
         let ancho_real = resultado_conexion.desktop_size.width;
         let alto_real = resultado_conexion.desktop_size.height;
@@ -887,7 +910,7 @@ mod rdp {
                                             match salida {
                                                 ActiveStageOutput::ResponseFrame(trama) => {
                                                     enmarcado.write_all(&trama).map_err(|_| {
-                                                        "Se cortó la conexión RDP.".to_string()
+                                                        "Se cortó la conexión de Escritorio remoto.".to_string()
                                                     })?;
                                                 }
                                                 ActiveStageOutput::GraphicsUpdate(rect) => {
@@ -913,12 +936,17 @@ mod rdp {
                     ultima_actividad = Instant::now();
                     let salidas = etapa
                         .process(&mut imagen, accion, &carga)
-                        .map_err(|e| format!("Error en la sesión RDP: {e}"))?;
+                        .map_err(|e| {
+                            eprintln!("RDP: error en la sesión: {e}");
+                            "Se interrumpió la sesión de Escritorio remoto; \
+                             vuelve a conectar."
+                                .to_string()
+                        })?;
                     for salida in salidas {
                         match salida {
                             ActiveStageOutput::ResponseFrame(trama) => {
                                 enmarcado.write_all(&trama).map_err(|_| {
-                                    "Se cortó la conexión RDP.".to_string()
+                                    "Se cortó la conexión de Escritorio remoto.".to_string()
                                 })?;
                             }
                             ActiveStageOutput::GraphicsUpdate(rect) => {
@@ -927,7 +955,7 @@ mod rdp {
                             ActiveStageOutput::Terminate(_) => return Ok(()),
                             ActiveStageOutput::DeactivateAll(_) => {
                                 return Err(
-                                    "El servidor RDP pidió reactivar la sesión; \
+                                    "Windows pidió reactivar la sesión; \
                                      vuelve a conectar."
                                         .into(),
                                 );
@@ -939,7 +967,7 @@ mod rdp {
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(_) => return Err("Se cortó la conexión RDP.".into()),
+                Err(_) => return Err("Se cortó la conexión de Escritorio remoto.".into()),
             }
 
             // Imagen: rectángulo sucio unido, RGBA comprimido con
@@ -1060,19 +1088,19 @@ mod rdp {
             .with_no_client_auth();
         config.resumption = rustls::client::Resumption::disabled();
         let nombre = rustls::pki_types::ServerName::try_from("localhost")
-            .map_err(|_| "Error TLS RDP.".to_string())?;
+            .map_err(|_| "No se pudo establecer la conexión segura con Escritorio remoto.".to_string())?;
         let conexion = rustls::ClientConnection::new(std::sync::Arc::new(config), nombre)
-            .map_err(|_| "Error TLS RDP.".to_string())?;
+            .map_err(|_| "No se pudo establecer la conexión segura con Escritorio remoto.".to_string())?;
         let mut flujo_tls = rustls::StreamOwned::new(conexion, flujo);
         flujo_tls
             .flush()
-            .map_err(|_| "No se pudo negociar TLS con el servidor RDP.".to_string())?;
+            .map_err(|_| "No se pudo establecer la conexión segura con Escritorio remoto.".to_string())?;
         // Leer un byte fuerza a completar el handshake si flush no bastó.
         let certificado = flujo_tls
             .conn
             .peer_certificates()
             .and_then(|certs| certs.first())
-            .ok_or("El servidor RDP no presentó certificado TLS.")?
+            .ok_or("No se pudo establecer la conexión segura con Escritorio remoto.")?
             .to_vec();
         use sha2::Digest as _;
         let huella = sha2::Sha256::digest(&certificado)
@@ -1087,13 +1115,13 @@ mod rdp {
     fn extraer_clave_publica(certificado: &[u8]) -> Result<Vec<u8>, String> {
         use x509_cert::der::Decode as _;
         let cert = x509_cert::Certificate::from_der(certificado)
-            .map_err(|_| "Certificado RDP no legible.".to_string())?;
+            .map_err(|_| "No se pudo establecer la conexión segura con Escritorio remoto.".to_string())?;
         cert.tbs_certificate
             .subject_public_key_info
             .subject_public_key
             .as_bytes()
             .map(|b| b.to_vec())
-            .ok_or_else(|| "Certificado RDP sin clave pública legible.".to_string())
+            .ok_or_else(|| "No se pudo establecer la conexión segura con Escritorio remoto.".to_string())
     }
 
     mod verificador {
