@@ -803,7 +803,11 @@ mod rdp {
             enable_credssp: false,
             keyboard_type: KeyboardType::IbmEnhanced,
             keyboard_subtype: 0,
-            keyboard_layout: 0x0000_0C0A, // español
+            // Distribución española: el identificador de teclado es
+            // 0x0000040A (KBDSP). 0x0C0A es el LANGID es-ES de
+            // ordenación tradicional, no una distribución: Windows
+            // no lo reconoce y la sesión caía a teclado inglés.
+            keyboard_layout: 0x0000_040A,
             keyboard_functional_keys_count: 12,
             ime_file_name: String::new(),
             dig_product_id: String::new(),
