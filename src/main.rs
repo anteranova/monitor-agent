@@ -211,6 +211,9 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             ubicacion TEXT NOT NULL DEFAULT '',
             servicio_id TEXT,
             nombre_servicio TEXT NOT NULL DEFAULT '',
+            programacion_tipo TEXT NOT NULL DEFAULT 'ciclo',
+            intervalo_seg INTEGER NOT NULL DEFAULT 300,
+            ultima_ejecucion TEXT,
             creado_en TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS logs_bloques (
@@ -218,6 +221,7 @@ fn crear_tablas(bd: &rusqlite::Connection) {
             monitor_id TEXT NOT NULL,
             nombre TEXT NOT NULL DEFAULT '',
             texto TEXT NOT NULL DEFAULT '',
+            es_regexp INTEGER NOT NULL DEFAULT 0,
             accion TEXT NOT NULL DEFAULT 'alertar',
             contador INTEGER NOT NULL DEFAULT 0,
             ultimo_evento INTEGER NOT NULL DEFAULT 0,
@@ -2795,6 +2799,14 @@ async fn procesar_comando(cfg: &Config,
             // (alertar / error / acumular) de un monitor.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
                 let resultado = logs::guardar_bloque(bd, comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("escanear_log") => {
+            // Task: lectura a petición de un monitor de logs
+            // (cadencia manual o «Leer ahora»).
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = logs::escanear_manual(bd, comando);
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }

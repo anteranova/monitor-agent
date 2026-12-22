@@ -1,6 +1,6 @@
 [package]
 name = "farant-agent"
-version = "0.7.38"
+version = "0.7.39"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,8 @@ chrono = "0.4"
 futures-util = "0.3"
 bytes = "1"
 sha2 = "0.10"
+# Expresiones regulares en los bloques de búsqueda de logs (src/logs.rs).
+regex = "1"
 # Leer los rotados .gz del log de autenticación SSH (src/ssh.rs),
 # en Rust puro para compilar igual en Windows (mingw).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

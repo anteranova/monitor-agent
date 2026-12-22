@@ -980,7 +980,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "farant-agent"
-version = "0.7.38"
+version = "0.7.39"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -998,6 +998,7 @@ dependencies = [
  "picky-krb",
  "postgres",
  "rand_core 0.6.4",
+ "regex",
  "reqwest",
  "rusqlite",
  "russh",

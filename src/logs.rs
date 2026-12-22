@@ -421,6 +421,48 @@ struct MonitorLog {
     ubicacion: String,
     servicio_id: Option<String>,
     nombre_servicio: String,
+    /// Cadencia de lectura: «ciclo» (cada ciclo de métricas) o
+    /// «intervalo» (cada intervalo_seg segundos, comprobado en
+    /// cada ciclo contra ultima_ejecucion, como las comprobaciones).
+    programacion_tipo: String,
+    intervalo_seg: i64,
+    ultima_ejecucion: Option<String>,
+}
+
+/// Columnas añadidas después (cadencia del monitor y regexp del
+/// bloque): en bases ya creadas se añaden al vuelo.
+fn asegurar_columnas(bd: &rusqlite::Connection) {
+    for (tabla, columna, definicion) in [
+        ("logs_monitorizados", "programacion_tipo",
+         "TEXT NOT NULL DEFAULT 'ciclo'"),
+        ("logs_monitorizados", "intervalo_seg",
+         "INTEGER NOT NULL DEFAULT 300"),
+        ("logs_monitorizados", "ultima_ejecucion", "TEXT"),
+        ("logs_bloques", "es_regexp",
+         "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let tiene = bd.prepare(&format!("PRAGMA table_info({tabla})"))
+            .and_then(|mut stmt| stmt
+                .query_map([], |f| f.get::<_, String>(1))
+                .map(|filas| filas.flatten().any(|c| c == columna)))
+            .unwrap_or(false);
+        if !tiene {
+            let _ = bd.execute(&format!(
+                "ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}"),
+                []);
+        }
+    }
+}
+
+/// Compila la expresión regular de un bloque con límites de tamaño:
+/// un patrón desbocado no debe tumbar el agente.
+fn compilar_regexp(texto: &str) -> Result<regex::Regex, String> {
+    regex::RegexBuilder::new(texto)
+        .size_limit(1024 * 1024)
+        .dfa_size_limit(1024 * 1024)
+        .build()
+        .map_err(|e| format!(
+            "La expresión regular no es válida: {e}"))
 }
 
 struct BloqueLog {
@@ -428,6 +470,7 @@ struct BloqueLog {
     monitor_id: String,
     nombre: String,
     texto: String,
+    es_regexp: bool,
     accion: String,
     contador: i64,
     ultimo_evento: i64,
@@ -436,13 +479,17 @@ struct BloqueLog {
 }
 
 fn cargar_monitores(bd: &rusqlite::Connection) -> Vec<MonitorLog> {
+    asegurar_columnas(bd);
     let mut monitores = Vec::new();
     if let Ok(mut stmt) = bd.prepare(
-        "SELECT id, tipo, ubicacion, servicio_id, nombre_servicio \
+        "SELECT id, tipo, ubicacion, servicio_id, nombre_servicio, \
+         programacion_tipo, intervalo_seg, ultima_ejecucion \
          FROM logs_monitorizados ORDER BY creado_en, id") {
         if let Ok(filas) = stmt.query_map([], |f| Ok(MonitorLog {
             id: f.get(0)?, tipo: f.get(1)?, ubicacion: f.get(2)?,
-            servicio_id: f.get(3)?, nombre_servicio: f.get(4)? })) {
+            servicio_id: f.get(3)?, nombre_servicio: f.get(4)?,
+            programacion_tipo: f.get(5)?, intervalo_seg: f.get(6)?,
+            ultima_ejecucion: f.get(7)? })) {
             monitores.extend(filas.flatten());
         }
     }
@@ -450,16 +497,19 @@ fn cargar_monitores(bd: &rusqlite::Connection) -> Vec<MonitorLog> {
 }
 
 fn cargar_bloques(bd: &rusqlite::Connection) -> Vec<BloqueLog> {
+    asegurar_columnas(bd);
     let mut bloques = Vec::new();
     if let Ok(mut stmt) = bd.prepare(
-        "SELECT id, monitor_id, nombre, texto, accion, contador, \
-         ultimo_evento, ultimo_evento_en, coincidencias_ultimo \
+        "SELECT id, monitor_id, nombre, texto, es_regexp, accion, \
+         contador, ultimo_evento, ultimo_evento_en, \
+         coincidencias_ultimo \
          FROM logs_bloques ORDER BY creado_en, id") {
         if let Ok(filas) = stmt.query_map([], |f| Ok(BloqueLog {
             id: f.get(0)?, monitor_id: f.get(1)?, nombre: f.get(2)?,
-            texto: f.get(3)?, accion: f.get(4)?, contador: f.get(5)?,
-            ultimo_evento: f.get(6)?, ultimo_evento_en: f.get(7)?,
-            coincidencias_ultimo: f.get(8)? })) {
+            texto: f.get(3)?, es_regexp: f.get::<_, i64>(4)? != 0,
+            accion: f.get(5)?, contador: f.get(6)?,
+            ultimo_evento: f.get(7)?, ultimo_evento_en: f.get(8)?,
+            coincidencias_ultimo: f.get(9)? })) {
             bloques.extend(filas.flatten());
         }
     }
@@ -498,15 +548,57 @@ pub fn listar_monitores(bd: &rusqlite::Connection) -> serde_json::Value {
                 "servicio_id": m.servicio_id,
                 "nombre_servicio": m.nombre_servicio,
                 "disponible": efectiva.is_some(),
+                "programacion": {
+                    "tipo": m.programacion_tipo,
+                    "segundos": m.intervalo_seg },
+                "ultima_ejecucion": m.ultima_ejecucion,
                 "bloques": bloques.iter()
                     .filter(|b| b.monitor_id == m.id)
                     .map(|b| serde_json::json!({
                         "id": b.id, "nombre": b.nombre, "texto": b.texto,
+                        "es_regexp": b.es_regexp,
                         "accion": b.accion, "contador": b.contador }))
                     .collect::<Vec<_>>(),
             })
         }).collect();
-    serde_json::json!({"ok": true, "monitores": monitores})
+    serde_json::json!({"ok": true, "monitores": monitores,
+        "aplicaciones_con_log": aplicaciones_con_log(bd)})
+}
+
+/// Servicios y aplicaciones monitorizados con log configurado y
+/// activado, con su ruta: para elegirlos al añadir la lectura de
+/// logs a la configuración sin reescribir la ubicación.
+fn aplicaciones_con_log(bd: &rusqlite::Connection)
+    -> Vec<serde_json::Value> {
+    let mut lista = Vec::new();
+    for tabla in ["servicios_monitorizados",
+                  "aplicaciones_monitorizadas"] {
+        let sql = format!(
+            "SELECT m.id, m.nombre, l.ubicacion, a.alias \
+             FROM {tabla} m \
+             JOIN logs_local l ON l.servicio_id = m.id \
+             LEFT JOIN alias_local a ON a.servicio_id = m.id \
+             WHERE l.activo = 1 AND trim(l.ubicacion) <> '' \
+             ORDER BY m.nombre");
+        if let Ok(mut stmt) = bd.prepare(&sql) {
+            if let Ok(filas) = stmt.query_map([], |f| Ok((
+                f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                f.get::<_, String>(2)?,
+                f.get::<_, Option<String>>(3)?))) {
+                for (id, nombre, ubicacion, alias)
+                    in filas.flatten() {
+                    if lista.iter().any(|v: &serde_json::Value|
+                        v["id"] == id) { continue; }
+                    lista.push(serde_json::json!({
+                        "id": id,
+                        "nombre": alias.filter(|a| !a.trim().is_empty())
+                            .unwrap_or(nombre),
+                        "ubicacion": ubicacion }));
+                }
+            }
+        }
+    }
+    lista
 }
 
 /// Siembra las posiciones al final de los ficheros que ya siguen la
@@ -581,19 +673,57 @@ pub fn guardar_monitor(bd: &rusqlite::Connection,
             return error_json("Has llegado al máximo de logs monitorizados en este servidor.");
         }
     }
+    // Cadencia: {programacion: {tipo, segundos}}; sin ella se
+    // mantiene la guardada (o ciclo al crear), para que los
+    // clientes antiguos no la pisen al editar la ruta.
+    let (prog_tipo, prog_segundos) =
+        match comando.get("programacion") {
+            Some(p) => {
+                let tipo = p.get("tipo").and_then(|v| v.as_str())
+                    .unwrap_or("ciclo");
+                if tipo != "ciclo" && tipo != "intervalo"
+                    && tipo != "manual" {
+                    return error_json(
+                        "Elige si se lee en cada ciclo, cada cierto tiempo o de manera manual.");
+                }
+                let segundos = p.get("segundos")
+                    .and_then(|v| v.as_i64()).unwrap_or(300)
+                    .clamp(10, 2592000);
+                (tipo.to_string(), segundos)
+            }
+            None => existente.as_ref().map(|m|
+                (m.programacion_tipo.clone(), m.intervalo_seg))
+                .unwrap_or_else(|| ("ciclo".to_string(), 300)),
+        };
+    let cadencia_cambia = existente.as_ref().map(|m|
+        m.programacion_tipo != prog_tipo
+            || m.intervalo_seg != prog_segundos).unwrap_or(true);
     let monitor_id = if id.is_empty() { generar_id() } else { id };
     let fuente_cambia = existente.as_ref().map(|m|
         m.tipo != tipo || m.ubicacion != ubicacion_guardar
             || m.servicio_id != servicio_guardar).unwrap_or(true);
+    asegurar_columnas(bd);
     let resultado = bd.execute(
         "INSERT INTO logs_monitorizados \
-         (id, tipo, ubicacion, servicio_id, nombre_servicio, creado_en) \
-         VALUES (?1,?2,?3,?4,?5,?6) \
+         (id, tipo, ubicacion, servicio_id, nombre_servicio, \
+          programacion_tipo, intervalo_seg, ultima_ejecucion, \
+          creado_en) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
          ON CONFLICT(id) DO UPDATE SET tipo=excluded.tipo, \
            ubicacion=excluded.ubicacion, servicio_id=excluded.servicio_id, \
-           nombre_servicio=excluded.nombre_servicio",
+           nombre_servicio=excluded.nombre_servicio, \
+           programacion_tipo=excluded.programacion_tipo, \
+           intervalo_seg=excluded.intervalo_seg, \
+           ultima_ejecucion=CASE WHEN ?10 THEN excluded.ultima_ejecucion \
+                                 ELSE logs_monitorizados.ultima_ejecucion END",
         rusqlite::params![monitor_id, tipo, ubicacion_guardar,
-            servicio_guardar, nombre_servicio, ahora()]);
+            servicio_guardar, nombre_servicio, prog_tipo,
+            prog_segundos,
+            // Al crear o cambiar la cadencia, el reloj del intervalo
+            // arranca ahora: la primera lectura llega pasado el
+            // intervalo (las posiciones ya están sembradas al final).
+            if cadencia_cambia { Some(ahora()) } else { None },
+            ahora(), cadencia_cambia]);
     if resultado.is_err() {
         return error_json("No se pudo guardar el monitor de logs en el agente.");
     }
@@ -601,7 +731,9 @@ pub fn guardar_monitor(bd: &rusqlite::Connection,
         let monitor = MonitorLog {
             id: monitor_id.clone(), tipo: tipo.clone(),
             ubicacion: ubicacion_guardar, servicio_id: servicio_guardar,
-            nombre_servicio: nombre_servicio.clone() };
+            nombre_servicio: nombre_servicio.clone(),
+            programacion_tipo: prog_tipo.clone(),
+            intervalo_seg: prog_segundos, ultima_ejecucion: None };
         if let Some(efectiva) = ubicacion_efectiva(bd, &monitor) {
             sembrar_posiciones(bd, &monitor_id, &efectiva);
         } else {
@@ -648,6 +780,8 @@ pub fn guardar_bloque(bd: &rusqlite::Connection,
     let monitor_id = texto_campo(comando, "monitor_id", 128);
     let id = texto_campo(comando, "id", 128);
     let texto = texto_campo(comando, "texto", 500);
+    let es_regexp = comando.get("es_regexp")
+        .and_then(|v| v.as_bool()).unwrap_or(false);
     let accion = texto_campo(comando, "accion", 32);
     let mut nombre = texto_campo(comando, "nombre", 80);
     if !cargar_monitores(bd).iter().any(|m| m.id == monitor_id) {
@@ -655,6 +789,11 @@ pub fn guardar_bloque(bd: &rusqlite::Connection,
     }
     if texto.is_empty() || texto.chars().any(|c| c.is_control()) {
         return error_json("Pon el texto que se busca en el log.");
+    }
+    if es_regexp {
+        if let Err(e) = compilar_regexp(&texto) {
+            return error_json(&e);
+        }
     }
     if !matches!(accion.as_str(), "alertar" | "error" | "acumular") {
         return error_json("Elige qué significa que aparezca: alertar, error o acumular.");
@@ -684,14 +823,16 @@ pub fn guardar_bloque(bd: &rusqlite::Connection,
         }
     }
     let bloque_id = if id.is_empty() { generar_id() } else { id };
+    asegurar_columnas(bd);
     let resultado = bd.execute(
         "INSERT INTO logs_bloques \
-         (id, monitor_id, nombre, texto, accion, creado_en) \
-         VALUES (?1,?2,?3,?4,?5,?6) \
+         (id, monitor_id, nombre, texto, es_regexp, accion, creado_en) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7) \
          ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre, \
-           texto=excluded.texto, accion=excluded.accion",
-        rusqlite::params![bloque_id, monitor_id, nombre, texto, accion,
-            ahora()]);
+           texto=excluded.texto, es_regexp=excluded.es_regexp, \
+           accion=excluded.accion",
+        rusqlite::params![bloque_id, monitor_id, nombre, texto,
+            if es_regexp { 1 } else { 0 }, accion, ahora()]);
     if resultado.is_err() {
         return error_json("No se pudo guardar el bloque en el agente.");
     }
@@ -788,13 +929,54 @@ pub fn escanear(bd: &rusqlite::Connection) {
     if monitores.is_empty() { return; }
     let bloques = cargar_bloques(bd);
     for monitor in &monitores {
+        // Cadencia: manual solo se lee a petición («Leer ahora»);
+        // intervalo, cada cierto tiempo comprobado contra la
+        // última lectura (las líneas se acumulan entre lecturas;
+        // las posiciones no avanzan hasta leer); ciclo, siempre.
+        if monitor.programacion_tipo == "manual" { continue; }
+        if monitor.programacion_tipo == "intervalo" {
+            let toca = monitor.ultima_ejecucion.as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|ultima| (chrono::Utc::now()
+                    - ultima.with_timezone(&chrono::Utc))
+                    .num_seconds() >= monitor.intervalo_seg)
+                .unwrap_or(true);
+            if !toca { continue; }
+        }
+        escanear_uno(bd, monitor, &bloques);
+    }
+}
+
+/// Lectura a petición de un monitor (cadencia manual, o «Leer
+/// ahora» en cualquier cadencia): lee las líneas nuevas acumuladas
+/// desde la última lectura y aplica sus bloques.
+pub fn escanear_manual(bd: &rusqlite::Connection,
+                       comando: &serde_json::Value)
+    -> serde_json::Value {
+    let id = texto_campo(comando, "id", 128);
+    let monitores = cargar_monitores(bd);
+    let Some(monitor) = monitores.iter().find(|m| m.id == id) else {
+        return error_json("Ese monitor de logs ya no existe en el agente.");
+    };
+    let bloques = cargar_bloques(bd);
+    escanear_uno(bd, monitor, &bloques);
+    serde_json::json!({"ok": true})
+}
+
+fn escanear_uno(bd: &rusqlite::Connection, monitor: &MonitorLog,
+                bloques: &[BloqueLog]) {
+    {
         let bloques_monitor: Vec<&BloqueLog> = bloques.iter()
             .filter(|b| b.monitor_id == monitor.id).collect();
-        if bloques_monitor.is_empty() { continue; }
+        if bloques_monitor.is_empty() { return; }
+        let _ = bd.execute(
+            "UPDATE logs_monitorizados SET ultima_ejecucion=?2 \
+             WHERE id=?1",
+            rusqlite::params![monitor.id, ahora()]);
         let Some(ubicacion) = ubicacion_efectiva(bd, monitor) else {
-            continue;
+            return;
         };
-        let Ok(ficheros) = listar_ficheros(&ubicacion) else { continue };
+        let Ok(ficheros) = listar_ficheros(&ubicacion) else { return };
         // Posiciones de ficheros que ya no siguen la estructura
         // (rotados fuera del patrón): fuera, para no acumular filas.
         if let Ok(mut stmt) = bd.prepare(
@@ -816,10 +998,17 @@ pub fn escanear(bd: &rusqlite::Connection) {
         for fichero in &ficheros {
             texto_nuevo.push_str(&leer_lineas_nuevas(bd, &monitor.id, fichero));
         }
-        if texto_nuevo.is_empty() { continue; }
+        if texto_nuevo.is_empty() { return; }
         for bloque in bloques_monitor {
+            let regexp = if bloque.es_regexp {
+                compilar_regexp(&bloque.texto).ok()
+            } else { None };
+            if bloque.es_regexp && regexp.is_none() { continue; }
             let coincidencias = texto_nuevo.lines()
-                .filter(|linea| linea.contains(&bloque.texto)).count() as i64;
+                .filter(|linea| match &regexp {
+                    Some(re) => re.is_match(linea),
+                    None => linea.contains(&bloque.texto),
+                }).count() as i64;
             if coincidencias == 0 { continue; }
             match bloque.accion.as_str() {
                 "acumular" => {
@@ -1190,5 +1379,63 @@ mod pruebas {
             "id": bloque_id }))["existia"], true);
         assert_eq!(borrar_monitor(&bd, &serde_json::json!({
             "id": monitor_id }))["existia"], true);
+    }
+
+    #[test]
+    fn bloque_regexp_y_cadencia_intervalo() {
+        let carpeta = carpeta_prueba("regexp-cadencia");
+        let ruta = carpeta.join("app.log");
+        std::fs::write(&ruta, "arranque\n").unwrap();
+        let bd = bd_monitorizacion();
+        // Regexp inválida: rechazada al guardar.
+        let monitor = guardar_monitor(&bd, &serde_json::json!({
+            "tipo_monitor": "fichero",
+            "ubicacion": ruta.to_string_lossy(),
+            "programacion": {"tipo": "intervalo", "segundos": 300} }));
+        assert_eq!(monitor["ok"], true, "{monitor}");
+        let monitor_id = monitor["id"].as_str().unwrap().to_string();
+        assert_eq!(guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "nombre": "Mal",
+            "texto": "ERROR(", "es_regexp": true,
+            "accion": "acumular" }))["ok"], false);
+        let bloque = guardar_bloque(&bd, &serde_json::json!({
+            "monitor_id": monitor_id, "nombre": "Errores 5xx",
+            "texto": r"HTTP 5\d\d", "es_regexp": true,
+            "accion": "acumular" }));
+        assert_eq!(bloque["ok"], true, "{bloque}");
+        let lista = listar_monitores(&bd);
+        assert_eq!(lista["monitores"][0]["programacion"]["tipo"],
+                   "intervalo");
+        assert_eq!(lista["monitores"][0]["bloques"][0]["es_regexp"],
+                   true);
+        // Con intervalo recién creado aún no toca leer.
+        anadir_lineas(&ruta, "HTTP 503 caido\nHTTP 200 ok\n");
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 0);
+        // Pasado el intervalo (última lectura atrasada) sí lee, y
+        // solo cuenta la línea que casa con la regexp.
+        bd.execute("UPDATE logs_monitorizados SET \
+            ultima_ejecucion='2020-01-01T00:00:00+00:00' WHERE id=?1",
+            rusqlite::params![monitor_id]).unwrap();
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 1);
+        // Manual: el ciclo no lee; «Leer ahora» sí.
+        let manual = guardar_monitor(&bd, &serde_json::json!({
+            "id": monitor_id, "tipo_monitor": "fichero",
+            "ubicacion": ruta.to_string_lossy(),
+            "programacion": {"tipo": "manual", "segundos": 300} }));
+        assert_eq!(manual["ok"], true, "{manual}");
+        anadir_lineas(&ruta, "HTTP 502 otro\n");
+        escanear(&bd);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 1);
+        let leido = escanear_manual(&bd, &serde_json::json!({
+            "id": monitor_id }));
+        assert_eq!(leido["ok"], true);
+        let (_, _, acumulados) = estado_para_centro(&bd);
+        assert_eq!(acumulados[0]["contador"], 2);
+        let _ = std::fs::remove_dir_all(&carpeta);
     }
 }
