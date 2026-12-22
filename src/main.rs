@@ -27,6 +27,37 @@ struct Config {
     token: String,
 }
 
+
+/// Rango de histórico pedido por el centro, en minutos; 0 = todo
+/// lo guardado (plan de pago, sin límite). El centro ya recorta al
+/// plan (Gratis: 1 semana); aquí solo se sanea el valor.
+fn minutos_historico(comando: &serde_json::Value) -> i64 {
+    comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60).clamp(0, 5_256_000)
+}
+
+/// Ancho de cubo (segundos) según el rango: un punto por minuto en
+/// la última hora y cubos más anchos al crecer el rango, para que
+/// la respuesta no explote (1 semana = 168 puntos por hora, etc.).
+fn cubo_historico(minutos: i64) -> i64 {
+    match minutos {
+        0 => 86_400,
+        m if m <= 120 => 60,
+        m if m <= 1_440 => 600,
+        m if m <= 10_080 => 3_600,
+        m if m <= 43_200 => 21_600,
+        _ => 86_400,
+    }
+}
+
+/// Fecha desde la que se trae el histórico (RFC3339); con 0, todo.
+fn desde_historico(minutos: i64) -> String {
+    if minutos == 0 {
+        "1970-01-01T00:00:00+00:00".to_string()
+    } else {
+        (chrono::Utc::now() - chrono::Duration::minutes(minutos)).to_rfc3339()
+    }
+}
+
 fn carpeta_datos() -> PathBuf {
     // Carpeta general, independiente de dónde esté el ejecutable.
     if let Ok(dir) = std::env::var("FARANT_DATA_DIR") {
@@ -1797,23 +1828,23 @@ async fn procesar_comando(cfg: &Config,
             }
         }
         Some("monitoring_history") => {
-            // Task: histórico de la última hora desde el SQLite local,
-            // compactado a un punto por minuto: valor = media del
+            // Task: histórico del rango pedido desde el SQLite local,
+            // compactado a un punto por cubo (minuto en la última hora): valor = media del
             // minuto y maximo = pico dentro de ese minuto, para que
             // la web marque outliers sin traer los puntos de 10 s.
             // Se responde de forma asíncrona con
             // el mismo task_id para que el centro lo conecte con la
             // petición API del usuario que lo pidió.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60).clamp(1, 1440);
-                let desde = (chrono::Utc::now()
-                    - chrono::Duration::minutes(minutos)).to_rfc3339();
+                let minutos = minutos_historico(comando);
+                let desde = desde_historico(minutos);
+                let cubo = cubo_historico(minutos);
                 let mut series = serde_json::json!({"cpu": [], "ram": [], "disco": []});
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT substr(fecha,1,16) AS minuto, avg(cpu), max(cpu), \
-                     avg(ram), max(ram), avg(disco), max(disco) FROM metricas \
-                     WHERE fecha >= ?1 GROUP BY minuto ORDER BY minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde], |f| {
+                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?2)*?2,'unixepoch') AS minuto, \
+                     avg(cpu), max(cpu), avg(ram), max(ram), avg(disco), max(disco) \
+                     FROM metricas WHERE fecha >= ?1 GROUP BY minuto ORDER BY minuto") {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
                             f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?, f.get::<_, f64>(5)?,
@@ -1834,11 +1865,12 @@ async fn procesar_comando(cfg: &Config,
                 // Serie por disco: un cuadro por disco en la web.
                 let mut por_disco: Vec<serde_json::Value> = Vec::new();
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT montaje, nombre, substr(fecha,1,16) AS minuto, \
+                    "SELECT montaje, nombre, \
+                     datetime((CAST(strftime('%s',fecha) AS INTEGER)/?2)*?2,'unixepoch') AS minuto, \
                      avg(uso), max(uso) FROM discos_historico \
                      WHERE fecha >= ?1 GROUP BY montaje, minuto \
                      ORDER BY montaje, minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde], |f| {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
                             f.get::<_, String>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?))
@@ -1864,8 +1896,8 @@ async fn procesar_comando(cfg: &Config,
             }
         }
         Some("service_history") => {
-            // Task: histórico de un servicio de la última hora desde
-            // el SQLite local, compactado a un punto por minuto:
+            // Task: histórico de un servicio del rango pedido desde
+            // el SQLite local, compactado a un punto por cubo:
             // valor = media del minuto y maximo = pico dentro de ese
             // minuto, igual que monitoring_history. Solo se trae al
             // abrir el detalle, no en cada ciclo de métricas.
@@ -1873,16 +1905,16 @@ async fn procesar_comando(cfg: &Config,
                 comando.get("task_id").and_then(|t| t.as_str()),
                 comando.get("servicio_id").and_then(|t| t.as_str()),
             ) {
-                let minutos = comando.get("minutos").and_then(|m| m.as_i64()).unwrap_or(60).clamp(1, 1440);
-                let desde = (chrono::Utc::now()
-                    - chrono::Duration::minutes(minutos)).to_rfc3339();
+                let minutos = minutos_historico(comando);
+                let desde = desde_historico(minutos);
+                let cubo = cubo_historico(minutos);
                 let mut series = serde_json::json!({"cpu": [], "ram": []});
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT substr(fecha,1,16) AS minuto, avg(cpu), max(cpu), \
-                     avg(ram_mb), max(ram_mb) FROM servicios_historico \
+                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?3)*?3,'unixepoch') AS minuto, \
+                     avg(cpu), max(cpu), avg(ram_mb), max(ram_mb) FROM servicios_historico \
                      WHERE servicio_id=?1 AND fecha >= ?2 \
                      GROUP BY minuto ORDER BY minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![servicio_id, desde], |f| {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![servicio_id, desde, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
                             f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?))
@@ -2850,6 +2882,19 @@ mod pruebas_monitorizados {
         assert_eq!(aplicaciones[0].nombre, "PostgreSQL 16");
         assert_eq!(cargar_servicios(&bd).len(), 2);
         assert_eq!(cargar_aplicaciones(&bd)[0].nombre, "PostgreSQL 16");
+    }
+
+    #[test]
+    fn historico_rangos_y_cubos() {
+        assert_eq!(cubo_historico(60), 60);
+        assert_eq!(cubo_historico(1_440), 600);
+        assert_eq!(cubo_historico(10_080), 3_600);
+        assert_eq!(cubo_historico(43_200), 21_600);
+        assert_eq!(cubo_historico(525_600), 86_400);
+        assert_eq!(cubo_historico(0), 86_400);
+        assert_eq!(minutos_historico(&serde_json::json!({"minutos": 0})), 0);
+        assert_eq!(minutos_historico(&serde_json::json!({})), 60);
+        assert!(desde_historico(0).starts_with("1970-"));
     }
 
     #[test]
