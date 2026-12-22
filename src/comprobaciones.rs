@@ -109,14 +109,15 @@ fn nombre_valido(nombre: &str) -> Result<String, String> {
     Ok(nombre.to_string())
 }
 
-/// Cadencia {tipo: ciclo|intervalo, segundos} saneada, como la de
-/// los scripts programados (10 s .. 30 días).
+/// Cadencia {tipo: manual|ciclo|intervalo, segundos} saneada,
+/// como la de los scripts programados (10 s .. 30 días). «Manual»
+/// es guardada pero sin correr sola (pausada).
 fn programacion(comando: &Value) -> (String, i64) {
     let p = comando.get("programacion").cloned().unwrap_or_else(|| json!({}));
-    let tipo = if p.get("tipo").and_then(|v| v.as_str()) == Some("ciclo") {
-        "ciclo"
-    } else {
-        "intervalo"
+    let tipo = match p.get("tipo").and_then(|v| v.as_str()) {
+        Some("manual") => "manual",
+        Some("ciclo") => "ciclo",
+        _ => "intervalo",
     };
     let segundos = p.get("segundos").and_then(|v| v.as_i64())
         .unwrap_or(300).clamp(10, 2_592_000);
@@ -781,10 +782,12 @@ pub fn revisar_programadas() {
                      fila[4].as_i64().unwrap_or(300),
                      fila[5].as_str().map(|t| t.to_string()))
                 };
-            let toca = tipo_prog == "ciclo" || proxima.as_deref()
+            // En manual no corre sola nunca (pausada).
+            let toca = tipo_prog != "manual"
+                && (tipo_prog == "ciclo" || proxima.as_deref()
                 .and_then(|f| chrono::DateTime::parse_from_rfc3339(f).ok())
                 .map(|f| f.with_timezone(&chrono::Utc) <= ahora)
-                .unwrap_or(true);
+                .unwrap_or(true));
             if !toca { continue; }
             // Reclamar: próxima = ahora + intervalo (en ciclo no
             // hace falta, toca siempre; se deja para el listado).
@@ -901,6 +904,22 @@ mod pruebas {
         assert_eq!(borrar_herramienta(&bd, &json!({ "id": id }))["tipo"],
                    json!("webservice"));
         assert_eq!(listar(&bd)["comprobaciones"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn cadencia_manual_se_guarda_como_manual() {
+        let bd = bd_memoria();
+        let r = guardar_herramienta(&bd, &json!({
+            "nombre": "Pausada",
+            "config": { "tipo": "ping", "destino": "example.com",
+                        "opciones": {} },
+            "programacion": { "tipo": "manual", "segundos": 300 },
+        }));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let lista = listar(&bd);
+        assert_eq!(
+            lista["comprobaciones"][0]["programacion"]["tipo"],
+            json!("manual"), "{lista}");
     }
 
     #[test]
