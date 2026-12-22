@@ -58,6 +58,31 @@ fn desde_historico(minutos: i64) -> String {
     }
 }
 
+/// Rango de histórico pedido por el centro: desde/hasta en
+/// segundos Unix si vienen (filtro por fecha y hora de la web) y
+/// si no, los minutos hacia atrás de siempre. Devuelve
+/// (desde, hasta) en RFC3339 y el ancho en minutos para el cubo
+/// (0 = todo lo guardado).
+fn rango_historico(comando: &serde_json::Value) -> (String, String, i64) {
+    let ahora = chrono::Utc::now();
+    let a_fecha = |segundos: i64| chrono::DateTime::from_timestamp(segundos, 0)
+        .map(|f| f.to_rfc3339())
+        .unwrap_or_else(|| ahora.to_rfc3339());
+    match (comando.get("desde").and_then(|v| v.as_i64()),
+           comando.get("hasta").and_then(|v| v.as_i64())) {
+        (Some(desde), Some(hasta)) => {
+            let hasta = hasta.min(ahora.timestamp());
+            let desde = desde.max(0).min(hasta);
+            let minutos = if desde == 0 { 0 } else { ((hasta - desde) / 60).max(1) };
+            (a_fecha(desde), a_fecha(hasta), minutos)
+        }
+        _ => {
+            let minutos = minutos_historico(comando);
+            (desde_historico(minutos), ahora.to_rfc3339(), minutos)
+        }
+    }
+}
+
 fn carpeta_datos() -> PathBuf {
     // Carpeta general, independiente de dónde esté el ejecutable.
     if let Ok(dir) = std::env::var("FARANT_DATA_DIR") {
@@ -1836,15 +1861,14 @@ async fn procesar_comando(cfg: &Config,
             // el mismo task_id para que el centro lo conecte con la
             // petición API del usuario que lo pidió.
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
-                let minutos = minutos_historico(comando);
-                let desde = desde_historico(minutos);
+                let (desde, hasta, minutos) = rango_historico(comando);
                 let cubo = cubo_historico(minutos);
                 let mut series = serde_json::json!({"cpu": [], "ram": [], "disco": []});
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?2)*?2,'unixepoch') AS minuto, \
+                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?3)*?3,'unixepoch') AS minuto, \
                      avg(cpu), max(cpu), avg(ram), max(ram), avg(disco), max(disco) \
-                     FROM metricas WHERE fecha >= ?1 GROUP BY minuto ORDER BY minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, cubo], |f| {
+                     FROM metricas WHERE fecha >= ?1 AND fecha <= ?2 GROUP BY minuto ORDER BY minuto") {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, hasta, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
                             f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?, f.get::<_, f64>(5)?,
@@ -1866,11 +1890,11 @@ async fn procesar_comando(cfg: &Config,
                 let mut por_disco: Vec<serde_json::Value> = Vec::new();
                 if let Ok(mut stmt) = bd.prepare(
                     "SELECT montaje, nombre, \
-                     datetime((CAST(strftime('%s',fecha) AS INTEGER)/?2)*?2,'unixepoch') AS minuto, \
+                     datetime((CAST(strftime('%s',fecha) AS INTEGER)/?3)*?3,'unixepoch') AS minuto, \
                      avg(uso), max(uso) FROM discos_historico \
-                     WHERE fecha >= ?1 GROUP BY montaje, minuto \
+                     WHERE fecha >= ?1 AND fecha <= ?2 GROUP BY montaje, minuto \
                      ORDER BY montaje, minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, cubo], |f| {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![desde, hasta, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
                             f.get::<_, String>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?))
@@ -1905,16 +1929,15 @@ async fn procesar_comando(cfg: &Config,
                 comando.get("task_id").and_then(|t| t.as_str()),
                 comando.get("servicio_id").and_then(|t| t.as_str()),
             ) {
-                let minutos = minutos_historico(comando);
-                let desde = desde_historico(minutos);
+                let (desde, hasta, minutos) = rango_historico(comando);
                 let cubo = cubo_historico(minutos);
                 let mut series = serde_json::json!({"cpu": [], "ram": []});
                 if let Ok(mut stmt) = bd.prepare(
-                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?3)*?3,'unixepoch') AS minuto, \
+                    "SELECT datetime((CAST(strftime('%s',fecha) AS INTEGER)/?4)*?4,'unixepoch') AS minuto, \
                      avg(cpu), max(cpu), avg(ram_mb), max(ram_mb) FROM servicios_historico \
-                     WHERE servicio_id=?1 AND fecha >= ?2 \
+                     WHERE servicio_id=?1 AND fecha >= ?2 AND fecha <= ?3 \
                      GROUP BY minuto ORDER BY minuto") {
-                    if let Ok(filas) = stmt.query_map(rusqlite::params![servicio_id, desde, cubo], |f| {
+                    if let Ok(filas) = stmt.query_map(rusqlite::params![servicio_id, desde, hasta, cubo], |f| {
                         Ok((f.get::<_, String>(0)?, f.get::<_, f64>(1)?,
                             f.get::<_, f64>(2)?, f.get::<_, f64>(3)?,
                             f.get::<_, f64>(4)?))
@@ -2895,6 +2918,15 @@ mod pruebas_monitorizados {
         assert_eq!(minutos_historico(&serde_json::json!({"minutos": 0})), 0);
         assert_eq!(minutos_historico(&serde_json::json!({})), 60);
         assert!(desde_historico(0).starts_with("1970-"));
+        // Filtro por fecha y hora: desde/hasta mandan sobre minutos.
+        let (desde, hasta, minutos) = rango_historico(
+            &serde_json::json!({"desde": 1_700_000_000, "hasta": 1_700_086_400, "minutos": 60}));
+        assert!(desde.starts_with("2023-11-14"));
+        assert!(hasta.starts_with("2023-11-15"));
+        assert_eq!(minutos, 1_440);
+        // Sin desde/hasta, el formato antiguo de minutos.
+        let (_, _, minutos) = rango_historico(&serde_json::json!({"minutos": 120}));
+        assert_eq!(minutos, 120);
     }
 
     #[test]
