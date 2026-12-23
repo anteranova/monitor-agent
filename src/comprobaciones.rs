@@ -143,7 +143,7 @@ fn id_valido(id: &str) -> bool {
 /// luego en cada ciclo ni filtra la línea en un mensaje).
 fn validar_config(config: &Value) -> Result<(String, String), String> {
     let tipo = texto(config, "tipo");
-    if !["ping", "webservice", "https", "telnet"].contains(&tipo.as_str()) {
+    if !["ping", "webservice", "https", "telnet", "puertos"].contains(&tipo.as_str()) {
         return Err("tipo de herramienta no válido".into());
     }
     let destino = texto(config, "destino");
@@ -154,6 +154,14 @@ fn validar_config(config: &Value) -> Result<(String, String), String> {
     let opciones = config.get("opciones").cloned().unwrap_or_else(|| json!({}));
     if !opciones.is_object() {
         return Err("las opciones no son válidas".into());
+    }
+    if tipo == "puertos" {
+        herramientas::analizar_puertos(&destino)?;
+        let accion = opciones.get("accion")
+            .and_then(|v| v.as_str()).unwrap_or("ninguna");
+        if !["ninguna", "alerta", "error"].contains(&accion) {
+            return Err("la acción al faltar un puerto no es válida".into());
+        }
     }
     if tipo == "webservice" {
         let cabeceras = opciones.get("cabeceras")
@@ -371,10 +379,20 @@ pub fn listar(bd: &rusqlite::Connection) -> Value {
         if let Ok(filas) = filas {
             for (id, nombre, config, tipo_prog, segundos, ultima, resultado)
                     in filas.flatten() {
-                let tipo = serde_json::from_str::<Value>(&config)
-                    .map(|c| texto(&c, "tipo")).unwrap_or_default();
+                let config_json: Value =
+                    serde_json::from_str(&config).unwrap_or_else(|_| json!({}));
+                let tipo = texto(&config_json, "tipo");
+                // Puertos y acción no son secreto: vuelven para
+                // poder editarlos (el resto de destinos, no).
+                let (puertos, accion) = if tipo == "puertos" {
+                    (json!(texto(&config_json, "destino")),
+                     json!(herramientas::accion_puertos(
+                         config_json.get("opciones")
+                             .unwrap_or(&Value::Null))))
+                } else { (Value::Null, Value::Null) };
                 comprobaciones.push(json!({
                     "id": id, "nombre": nombre, "tipo": tipo,
+                    "puertos": puertos, "accion": accion,
                     "programacion": programacion_json(&tipo_prog, segundos),
                     "ultima_ejecucion": ultima,
                     "ultimo": ultimo_resumen(resultado),
@@ -446,7 +464,11 @@ fn sanear(valor: &str, config: &Value) -> String {
 
 fn sanear_con_limite(valor: &str, config: &Value, max: usize) -> String {
     let mut limpio = valor.to_string();
-    let destino = texto(config, "destino");
+    // En puertos el «destino» es la lista de puertos, que sí se
+    // enseña en el resumen y la salida: no es secreto.
+    let destino = if texto(config, "tipo") == "puertos" {
+        String::new()
+    } else { texto(config, "destino") };
     if !destino.is_empty() {
         limpio = limpio.replace(&destino, "el destino");
     }
@@ -526,6 +548,7 @@ fn salida_herramienta(config: &Value, resultado: &Value,
                 (true, true) => resumen.to_string(),
             }
         }
+        "puertos" => campo("salida"),
         _ => resumen.to_string(),
     };
     let salida = if salida.trim().is_empty() {
@@ -590,6 +613,11 @@ fn resumir_herramienta(config: &Value, resultado: &Value) -> Value {
         "duracion_ms": resultado.get("duracion_ms").cloned()
             .unwrap_or(Value::Null),
         "dias_certificado": dias_certificado,
+        // Solo puertos: qué hacer si falta (ninguna/alerta/error).
+        "nivel_alerta": if tipo == "puertos" {
+            json!(herramientas::accion_puertos(
+                config.get("opciones").unwrap_or(&Value::Null)))
+        } else { Value::Null },
         "fecha": resultado.get("ejecutado_en").cloned()
             .unwrap_or_else(|| json!(chrono::Utc::now().to_rfc3339())),
     })
@@ -669,6 +697,8 @@ fn estado_desde(bd: &rusqlite::Connection) -> Value {
                     "duracion_ms": ultimo.get("duracion_ms").cloned()
                         .unwrap_or(Value::Null),
                     "dias_certificado": ultimo.get("dias_certificado")
+                        .cloned().unwrap_or(Value::Null),
+                    "nivel_alerta": ultimo.get("nivel_alerta")
                         .cloned().unwrap_or(Value::Null),
                     "fecha": ultimo.get("fecha").cloned()
                         .unwrap_or(Value::Null),

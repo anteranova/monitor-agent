@@ -1,7 +1,9 @@
 // Herramientas de diagnóstico que ejecuta el agente desde el
 // servidor del cliente: ping, llamada a webservice, diagnóstico
-// HTTPS y telnet (conexión TCP). La configuración es un JSON único
-//   {"tipo": "ping"|"webservice"|"https"|"telnet", "destino": "...",
+// HTTPS, telnet (conexión TCP) y puertos en escucha en la propia
+// máquina. La configuración es un JSON único
+//   {"tipo": "ping"|"webservice"|"https"|"telnet"|"puertos",
+//    "destino": "...",
 //    "opciones": {...}}
 // que llega por task manual o se guarda tal cual en la tabla
 // herramientas_programadas de este SQLite (ver comprobaciones.rs)
@@ -10,6 +12,7 @@
 
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,7 @@ pub async fn ejecutar(config: &Value) -> Value {
         "webservice" => webservice(&destino, &opciones).await,
         "https" => https(&destino, &opciones).await,
         "telnet" => telnet(&destino, &opciones).await,
+        "puertos" => puertos(&destino, &opciones),
         _ => json!({"ok": false, "error": "tipo de herramienta no válido"}),
     };
     if let Some(obj) = resultado.as_object_mut() {
@@ -831,6 +835,177 @@ fn servicio_probable(puerto: u16) -> Option<&'static str> {
     })
 }
 
+
+/// Puertos esperados escritos como «443, 80/tcp, 53/udp» (sin
+/// protocolo = TCP). Varios, sin duplicados, 1..=65535.
+pub fn analizar_puertos(destino: &str)
+    -> Result<Vec<(String, u16)>, String>
+{
+    let mut puertos: Vec<(String, u16)> = Vec::new();
+    for parte in destino.split(|c: char| c == ',' || c == ';'
+                               || c.is_whitespace()) {
+        let parte = parte.trim().to_lowercase();
+        if parte.is_empty() { continue; }
+        let (protocolo, numero) = match parte.split_once('/') {
+            Some((a, b)) if a == "tcp" || a == "udp" => (a, b),
+            Some((a, b)) if b == "tcp" || b == "udp" => (b, a),
+            Some(_) => return Err(format!(
+                "«{parte}» no es un puerto válido: escribe 443, \
+                 443/tcp o 53/udp")),
+            None => ("tcp", parte.as_str()),
+        };
+        let puerto: u16 = numero.parse().ok()
+            .filter(|p| *p >= 1)
+            .ok_or_else(|| format!(
+                "«{parte}» no es un puerto válido (1 a 65535)"))?;
+        let entrada = (protocolo.to_string(), puerto);
+        if !puertos.contains(&entrada) { puertos.push(entrada); }
+        if puertos.len() > 50 {
+            return Err("demasiados puertos (máx. 50)".into());
+        }
+    }
+    if puertos.is_empty() {
+        return Err("escribe al menos un puerto, por ejemplo \
+                    443, 80/tcp, 53/udp".into());
+    }
+    Ok(puertos)
+}
+
+/// Acción al faltar un puerto en la comprobación programada:
+/// ninguna (solo se ve fallando en Monitorización), alerta
+/// (warning) o error. Viaja en el resumen para que el centro
+/// abra la alerta con ese nivel; la configuración no sale.
+pub fn accion_puertos(opciones: &Value) -> &'static str {
+    match opciones.get("accion").and_then(|v| v.as_str()) {
+        Some("alerta") => "alerta",
+        Some("error") => "error",
+        _ => "ninguna",
+    }
+}
+
+/// Puertos en escucha según el sistema operativo: en Linux la
+/// tabla del núcleo (/proc/net, TCP en LISTEN y UDP enlazado),
+/// en Windows netstat. Identidad protocolo+puerto: la dirección
+/// de enlace (0.0.0.0, 127.0.0.1, IPv6) no importa.
+fn puertos_en_escucha() -> Result<HashSet<(String, u16)>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut conjunto = HashSet::new();
+        let mut leido = false;
+        for (ruta, protocolo, estado) in [
+            ("/proc/net/tcp", "tcp", "0A"),
+            ("/proc/net/tcp6", "tcp", "0A"),
+            ("/proc/net/udp", "udp", "07"),
+            ("/proc/net/udp6", "udp", "07"),
+        ] {
+            let Ok(texto) = std::fs::read_to_string(ruta) else {
+                continue;
+            };
+            leido = true;
+            for linea in texto.lines().skip(1) {
+                let campos: Vec<&str> = linea.split_whitespace().collect();
+                if campos.len() < 4 || campos[3] != estado { continue; }
+                if let Some((_, puerto_hex)) = campos[1].rsplit_once(':') {
+                    if let Ok(puerto) =
+                        u16::from_str_radix(puerto_hex, 16) {
+                        if puerto >= 1 {
+                            conjunto.insert(
+                                (protocolo.to_string(), puerto));
+                        }
+                    }
+                }
+            }
+        }
+        if leido { return Ok(conjunto); }
+        Err("no se pudo leer la tabla de puertos del sistema".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let salida = std::process::Command::new("netstat")
+            .args(["-ano"]).output()
+            .map_err(|e| format!("no se pudo ejecutar netstat: {e}"))?;
+        let texto = String::from_utf8_lossy(&salida.stdout);
+        let mut conjunto = HashSet::new();
+        for linea in texto.lines() {
+            let campos: Vec<&str> = linea.split_whitespace().collect();
+            if campos.len() < 4 { continue; }
+            let protocolo = match campos[0] {
+                "TCP" if campos.iter().any(|c| *c == "LISTENING") =>
+                    "tcp",
+                "UDP" => "udp",
+                _ => continue,
+            };
+            if let Some((_, puerto)) = campos[1].rsplit_once(':') {
+                if let Ok(puerto) = puerto.parse::<u16>() {
+                    if puerto >= 1 {
+                        conjunto.insert((protocolo.to_string(), puerto));
+                    }
+                }
+            }
+        }
+        Ok(conjunto)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err("sistema no soportado para puertos en escucha".into())
+    }
+}
+
+/// Herramienta «puertos»: ¿escuchan en esta máquina los puertos
+/// esperados? Sin red: se lee la tabla del sistema.
+fn puertos(destino: &str, opciones: &Value) -> Value {
+    let esperados = match analizar_puertos(destino) {
+        Ok(p) => p,
+        Err(e) => return json!({ "ok": false, "error": e,
+                                 "resumen": "Puertos no válidos" }),
+    };
+    let en_escucha = match puertos_en_escucha() {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": e,
+                                 "resumen": "No se pudieron leer los \
+                                             puertos en escucha" }),
+    };
+    let mut detalle = Vec::new();
+    let mut faltan: Vec<String> = Vec::new();
+    let mut lineas: Vec<String> = Vec::new();
+    for (protocolo, puerto) in &esperados {
+        let escucha = en_escucha.contains(&(protocolo.clone(), *puerto));
+        let nombre = format!("{puerto}/{protocolo}");
+        if !escucha { faltan.push(nombre.clone()); }
+        lineas.push(format!("{nombre} — {}",
+            if escucha { "en escucha" } else { "no escucha" }));
+        detalle.push(json!({
+            "puerto": puerto, "protocolo": protocolo,
+            "escucha": escucha,
+        }));
+    }
+    let ok = faltan.is_empty();
+    let resumen = if ok {
+        if esperados.len() == 1 {
+            format!("{}/{} en escucha", esperados[0].1, esperados[0].0)
+        } else {
+            format!("{}/{} puertos en escucha",
+                    esperados.len(), esperados.len())
+        }
+    } else if faltan.len() == 1 {
+        format!("No escucha {}", faltan[0])
+    } else {
+        format!("No escuchan {} de {} puertos: {}",
+                faltan.len(), esperados.len(), faltan.join(", "))
+    };
+    json!({
+        "ok": ok,
+        "resumen": resumen,
+        "salida": lineas.join("\n"),
+        "puertos": detalle,
+        "faltan": faltan,
+        "accion": accion_puertos(opciones),
+        "error": if ok { Value::Null } else {
+            json!(format!("No escucha: {}", faltan.join(", ")))
+        },
+    })
+}
+
 /// Quita las secuencias de negociación telnet (IAC …) de lo
 /// recibido y dice si las había. El resto se devuelve como texto.
 fn limpiar_telnet(bytes: &[u8]) -> (String, bool) {
@@ -1103,6 +1278,35 @@ mod pruebas {
         assert_eq!(r["certificado_valido"], json!(true));
     }
 
+
+    #[test]
+    fn analiza_puertos_varios_y_rechaza_malos() {
+        let p = analizar_puertos("443, 80/tcp 53/udp, 443").unwrap();
+        assert_eq!(p, vec![("tcp".to_string(), 443),
+                            ("tcp".to_string(), 80),
+                            ("udp".to_string(), 53)]);
+        assert!(analizar_puertos("").is_err());
+        assert!(analizar_puertos("0").is_err());
+        assert!(analizar_puertos("70000").is_err());
+        assert!(analizar_puertos("443/sctp").is_err());
+    }
+
+    #[tokio::test]
+    async fn puertos_detecta_escucha_y_ausencia() {
+        let escucha = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        let r = ejecutar(&json!({"tipo": "puertos",
+            "destino": format!("{puerto}/tcp"),
+            "opciones": {"accion": "error"}})).await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["accion"], json!("error"));
+        drop(escucha);
+        let r = ejecutar(&json!({"tipo": "puertos",
+            "destino": format!("{puerto}/tcp"),
+            "opciones": {}})).await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert_eq!(r["accion"], json!("ninguna"));
+    }
 
     #[test]
     fn limpia_negociacion_telnet() {
