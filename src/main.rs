@@ -594,6 +594,10 @@ fn main() {
     #[cfg(windows)]
     {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--desinstalar-todo") {
+            desinstalar_todo();
+            return;
+        }
         if args.iter().any(|a| a == "--uninstall") {
             desinstalar_servicio_windows();
             return;
@@ -612,6 +616,10 @@ fn main() {
     #[cfg(not(windows))]
     {
         let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--desinstalar-todo") {
+            desinstalar_todo();
+            return;
+        }
         if args.iter().any(|a| a == "--uninstall") {
             desinstalar_servicio_systemd();
             return;
@@ -2021,6 +2029,170 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
         }})
 }
 
+/// Todas las versiones del agente instaladas en esta máquina: la
+/// propia, las del registro de ejecutables, las que tengan servicio
+/// (unidad systemd en Linux) y las que se vean como ejecutable en la
+/// carpeta del usuario o en la legada. Para desinstalarlo todo al
+/// borrar el servidor: no debe quedar ninguna versión corriendo ni
+/// ningún ejecutable suelto.
+fn versiones_instaladas() -> Vec<String> {
+    let mut versiones: Vec<String> = vec![VERSION.to_string()];
+    let mut anadir = |v: &str| {
+        if version_valida(v) && !versiones.iter().any(|x| x == v) {
+            versiones.push(v.to_string());
+        }
+    };
+    for v in leer_registro_ejecutables().keys() { anadir(v); }
+    #[cfg(not(windows))]
+    if let Ok(entradas) = std::fs::read_dir("/etc/systemd/system") {
+        for entrada in entradas.flatten() {
+            let nombre = entrada.file_name().to_string_lossy().to_string();
+            if let Some(v) = nombre.strip_prefix("farant-agent-")
+                .and_then(|resto| resto.strip_suffix(".service")) {
+                anadir(v);
+            }
+        }
+    }
+    for carpeta in [carpeta_ejecutable(),
+                    carpeta_datos().join("bin"),
+                    PathBuf::from("/usr/local/bin")] {
+        if let Ok(entradas) = std::fs::read_dir(&carpeta) {
+            for entrada in entradas.flatten() {
+                let nombre = entrada.file_name().to_string_lossy().to_string();
+                if let Some(v) = nombre.strip_prefix("farant-agent-")
+                    .map(|resto| resto.strip_suffix(".exe").unwrap_or(resto)) {
+                    anadir(v);
+                }
+            }
+        }
+    }
+    versiones
+}
+
+/// ¿Es seguro borrar entera esta carpeta de datos? Solo la nuestra:
+/// nunca la raíz ni una carpeta ajena si FARANT_DATA_DIR apuntara a
+/// otro sitio. Debe llamarse farant (sin importar mayúsculas) o
+/// contener ficheros conocidos del agente.
+fn carpeta_datos_borrable(carpeta: &std::path::Path) -> bool {
+    if carpeta.parent().is_none() { return false; }
+    let nombre = carpeta.file_name()
+        .map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    nombre.contains("farant")
+        || ["farant-agent.json", "ejecutables.json", "historico.sqlite"]
+            .iter().any(|f| carpeta.join(f).exists())
+        || carpeta.read_dir().map(|mut e| e.next().is_none()).unwrap_or(false)
+}
+
+/// Modo --desinstalar-todo (proceso auxiliar desacoplado): quita los
+/// servicios de TODAS las versiones, borra todos los ejecutables y
+/// borra entera la carpeta de datos (configuración, SQLite con el
+/// histórico y credenciales, scripts…), sin dejar nada. Corre fuera
+/// del servicio para poder parar también el propio; espera unos
+/// segundos a que la respuesta del task salga y reintenta los
+/// borrados mientras los procesos de los servicios terminan de
+/// salir y sueltan los ficheros.
+fn desinstalar_todo() {
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    registrar_ejecutables_conocidos();
+    let versiones = versiones_instaladas();
+    // Anotar todas las rutas antes de tocar nada: el registro y las
+    // unidades son la única pista de las copias fuera de esta
+    // carpeta, y la carpeta de datos se borra al final.
+    let mut ejecutables: Vec<PathBuf> = Vec::new();
+    for version in &versiones {
+        for ruta in rutas_ejecutable_version(version) {
+            if ruta.exists() && !ejecutables.contains(&ruta) {
+                ejecutables.push(ruta);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if !ejecutables.contains(&exe) { ejecutables.push(exe); }
+    }
+    // Primero los servicios de las demás versiones y el propio al
+    // final: este auxiliar no es el proceso del servicio, así que
+    // puede pararlo sin matarse a sí mismo.
+    for version in versiones.iter().filter(|v| *v != VERSION) {
+        desinstalar_servicio_directo(version);
+    }
+    desinstalar_servicio_directo(VERSION);
+    // Ejecutables: el de esta versión es el que está corriendo como
+    // auxiliar, así que en Windows puede estar bloqueado hasta que
+    // salgamos; se reintenta y, si aun así queda, un último auxiliar
+    // mínimo lo borra tras nuestra salida.
+    let quedan = !borrar_ejecutables(&ejecutables);
+    let carpeta = carpeta_datos();
+    if carpeta.exists() && carpeta_datos_borrable(&carpeta) {
+        for intento in 0..60 {
+            if std::fs::remove_dir_all(&carpeta).is_ok() || !carpeta.exists() {
+                break;
+            }
+            if intento < 59 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+    }
+    if quedan {
+        let restantes: Vec<PathBuf> = ejecutables.into_iter()
+            .filter(|r| r.exists()).collect();
+        #[cfg(windows)]
+        {
+            let lista = restantes.iter()
+                .map(|r| format!("'{}'", r.display().to_string().replace('\'', "''")))
+                .collect::<Vec<_>>().join(",");
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                       "-Command",
+                       &format!("Start-Sleep 3; foreach ($r in @({lista})) {{ for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $r); $i++) {{ try {{ Remove-Item -LiteralPath $r -Force -ErrorAction Stop }} catch {{ Start-Sleep 1 }} }} }}")])
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let lista = restantes.iter()
+                .map(|r| format!("'{}'", r.display().to_string().replace('\'', "'\\''")))
+                .collect::<Vec<_>>().join(" ");
+            let guion = format!(
+                "sleep 3; for r in {lista}; do i=0; \
+                 while [ -e \"$r\" ] && [ $i -lt 60 ]; do rm -f \"$r\"; \
+                 i=$((i+1)); [ -e \"$r\" ] && sleep 1; done; done");
+            let _ = std::process::Command::new("systemd-run")
+                .args(["--collect", "--unit=farant-desinstalar-todo-final",
+                       "sh", "-c", &guion])
+                .spawn()
+                .or_else(|_| std::process::Command::new("sh")
+                    .args(["-c", &guion]).spawn());
+        }
+    }
+}
+
+/// Task desinstalar_todo: el servidor se ha borrado en Farant. Se
+/// lanza el auxiliar --desinstalar-todo desacoplado (en Linux con
+/// systemd-run para salir del cgroup de este servicio, que va a
+/// pararse) y se responde enseguida: unos segundos después no queda
+/// ni servicio, ni ejecutables, ni configuración, ni SQLite.
+fn tarea_desinstalar_todo() -> serde_json::Value {
+    let Ok(exe) = std::env::current_exe() else {
+        return serde_json::json!({"ok": false,
+            "error": "no se encontró el ejecutable del agente"});
+    };
+    #[cfg(windows)]
+    let lanzado = std::process::Command::new(&exe)
+        .arg("--desinstalar-todo").spawn();
+    #[cfg(not(windows))]
+    let lanzado = std::process::Command::new("systemd-run")
+        .args(["--collect", "--unit=farant-desinstalar-todo",
+               &exe.display().to_string(), "--desinstalar-todo"])
+        .spawn()
+        .or_else(|_| std::process::Command::new(&exe)
+            .arg("--desinstalar-todo").spawn());
+    match lanzado {
+        Ok(_) => serde_json::json!({"ok": true,
+            "detalle": "desinstalación completa lanzada: se quitan todas las versiones, los ejecutables y la carpeta de datos"}),
+        Err(e) => serde_json::json!({"ok": false,
+            "error": format!("no se pudo lanzar la desinstalación completa: {e}")}),
+    }
+}
+
 async fn procesar_comando(cfg: &Config,
                           salida: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
                           bd: &rusqlite::Connection,
@@ -2371,6 +2543,15 @@ async fn procesar_comando(cfg: &Config,
         Some("desinstalar_agente") => {
             if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
                 let resultado = tarea_desinstalar_agente(comando);
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
+        Some("desinstalar_todo") => {
+            // El servidor se ha borrado en Farant: desinstalarse por
+            // completo (todas las versiones, ejecutables y carpeta
+            // de datos con configuración y SQLite).
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let resultado = tarea_desinstalar_todo();
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
@@ -3054,6 +3235,27 @@ mod pruebas_rutas {
         assert!(copias.iter().all(|c| !c.exists()));
         assert!(otra.exists(), "no se tocan otras versiones");
         let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn la_carpeta_de_datos_solo_se_borra_si_es_la_nuestra() {
+        // Al borrar el servidor se borra entera la carpeta de datos,
+        // pero nunca una carpeta ajena si FARANT_DATA_DIR apuntara a
+        // otro sitio, ni mucho menos la raíz.
+        assert!(carpeta_datos_borrable(
+            std::path::Path::new("/etc/farant")));
+        assert!(carpeta_datos_borrable(
+            std::path::Path::new("C:\\ProgramData\\Farant")));
+        assert!(!carpeta_datos_borrable(std::path::Path::new("/")));
+        let ajena = std::env::temp_dir()
+            .join(format!("carpeta-ajena-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ajena);
+        std::fs::write(ajena.join("documento.txt"), b"x").unwrap();
+        assert!(!carpeta_datos_borrable(&ajena));
+        std::fs::write(ajena.join("historico.sqlite"), b"x").unwrap();
+        assert!(carpeta_datos_borrable(&ajena),
+            "con ficheros del agente dentro sí es la nuestra");
+        let _ = std::fs::remove_dir_all(&ajena);
     }
 
     /// Escenario real de Linux (19 dic 2026): la versión a borrar
