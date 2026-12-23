@@ -861,6 +861,74 @@ async fn ejecutar_una(clase: &str, id: &str, datos: &Value) {
              inicio.elapsed().as_millis());
 }
 
+/// Task ejecutar_comprobacion_ahora: ejecuta a petición una
+/// comprobación o query en cadencia manual (el icono de ejecutar
+/// de su tarjeta en Monitorización). Solo manual: las periódicas
+/// corren solas a su cadencia. Guarda el resultado como último
+/// (igual que una automática) y devuelve el estado resumido
+/// completo para que el centro pinte la tarjeta sin esperar al
+/// siguiente ciclo. Sin contenido: ni destino ni query salen.
+pub async fn ejecutar_ahora(comando: &Value) -> Value {
+    let clase = texto(comando, "clase");
+    let id = texto(comando, "id");
+    if clase != "herramienta" && clase != "consulta_bd" || !id_valido(&id) {
+        return json!({ "ok": false,
+            "error": "la comprobación no es válida" });
+    }
+    let Some(bd) = abrir() else {
+        return json!({ "ok": false,
+            "error": "el agente no pudo abrir su base local" });
+    };
+    use rusqlite::OptionalExtension;
+    // (datos para ejecutar_una, cadencia, nombre)
+    let fila: Option<(Value, String, String)> = if clase == "herramienta" {
+        bd.query_row(
+            "SELECT config, programacion_tipo, nombre
+             FROM herramientas_programadas WHERE id=?1 AND activa=1",
+            rusqlite::params![id],
+            |f| Ok((json!({ "config": f.get::<_, String>(0)? }),
+                    f.get::<_, String>(1)?, f.get::<_, String>(2)?)),
+        ).optional().ok().flatten()
+    } else {
+        bd.query_row(
+            "SELECT recurso_id, query, programacion_tipo, nombre
+             FROM consultas_bd_programadas WHERE id=?1 AND activa=1",
+            rusqlite::params![id],
+            |f| Ok((json!({ "recurso_id": f.get::<_, String>(0)?,
+                            "query": f.get::<_, String>(1)? }),
+                    f.get::<_, String>(2)?, f.get::<_, String>(3)?)),
+        ).optional().ok().flatten()
+    };
+    let Some((datos, tipo_prog, nombre)) = fila else {
+        return json!({ "ok": false,
+            "error": "esa comprobación ya no existe en este servidor" });
+    };
+    if tipo_prog != "manual" {
+        return json!({ "ok": false, "error":
+            "solo se puede ejecutar a mano una comprobación en modo manual" });
+    }
+    if !en_curso().lock().unwrap().insert(id.clone()) {
+        return json!({ "ok": false,
+            "error": "ya se está ejecutando" });
+    }
+    ejecutar_una(&clase, &id, &datos).await;
+    en_curso().lock().unwrap().remove(&id);
+    let estado = estado_desde(&bd);
+    let item = estado.as_array()
+        .and_then(|lista| lista.iter()
+            .find(|i| i.get("id").and_then(|v| v.as_str()) == Some(&id)
+                      && i.get("clase").and_then(|v| v.as_str())
+                          == Some(&clase)))
+        .cloned().unwrap_or(Value::Null);
+    json!({
+        "ok": true,
+        "nombre": nombre,
+        "resultado_ok": item.get("ok").cloned().unwrap_or(Value::Null),
+        "resumen": item.get("resumen").cloned().unwrap_or(Value::Null),
+        "estado": estado,
+    })
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -1045,14 +1113,14 @@ mod pruebas {
             .await.unwrap();
         let puerto = escucha.local_addr().unwrap().port();
         drop(escucha);
-        assert_eq!(guardar_herramienta(&bd, &json!({
+        let telnet_id = guardar_herramienta(&bd, &json!({
             "nombre": "Puerto tienda",
             "config": { "tipo": "telnet", "destino": "127.0.0.1",
                         "opciones": { "puerto": puerto,
                                       "timeout_s": 2,
                                       "espera_banner_ms": 0 } },
             "programacion": { "tipo": "ciclo", "segundos": 10 },
-        }))["ok"], json!(true));
+        }))["id"].as_str().unwrap().to_string();
         assert_eq!(guardar_consulta(&bd, &json!({
             "nombre": "Pendientes", "recurso_id": recurso,
             "query": "SELECT count(*) AS pendientes FROM pedidos \
@@ -1087,6 +1155,29 @@ mod pruebas {
         assert_eq!(query["ok"], json!(true), "{query}");
         assert_eq!(query["filas"], json!([[1]]));
         assert!(!estado.to_string().contains("SELECT"), "{estado}");
+        // Ejecutar a mano una periódica se rechaza; una manual sí
+        // corre a petición y guarda su resultado.
+        let r = ejecutar_ahora(&json!({
+            "clase": "herramienta", "id": telnet_id })).await;
+        assert_eq!(r["ok"], json!(false), "{r}");
+        let bd = rusqlite::Connection::open(&ruta_local).unwrap();
+        let manual_id = guardar_herramienta(&bd, &json!({
+            "nombre": "Puerto manual",
+            "config": { "tipo": "telnet", "destino": "127.0.0.1",
+                        "opciones": { "puerto": puerto,
+                                      "timeout_s": 2,
+                                      "espera_banner_ms": 0 } },
+            "programacion": { "tipo": "manual", "segundos": 300 },
+        }))["id"].as_str().unwrap().to_string();
+        drop(bd);
+        let r = ejecutar_ahora(&json!({
+            "clase": "herramienta", "id": manual_id })).await;
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(r["resultado_ok"], json!(false), "{r}");
+        let item = r["estado"].as_array().unwrap().iter()
+            .find(|i| i["id"] == json!(manual_id)).unwrap();
+        assert_eq!(item["ok"], json!(false), "{item}");
+        assert!(!item["fecha"].is_null(), "{item}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2684,6 +2684,23 @@ async fn procesar_comando(cfg: &Config,
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
+        Some("ejecutar_comprobacion_ahora") => {
+            // Ejecutar a petición una comprobación/query en manual
+            // (icono de su tarjeta en Monitorización). En segundo
+            // plano: puede tardar y no debe frenar el ciclo.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let task_id = task_id.to_string();
+                let comando = comando.clone();
+                let salida = salida.clone();
+                tokio::spawn(async move {
+                    let resultado =
+                        comprobaciones::ejecutar_ahora(&comando).await;
+                    let _ = salida.send(serde_json::json!({
+                        "tipo": "task_respuesta", "task_id": task_id,
+                        "resultado": resultado}));
+                });
+            }
+        }
         Some("subir_script") => {
             // Task: subir/modificar un script del cliente. El agente
             // verifica tamaño (1 MB) y checksum SHA-256 antes de
