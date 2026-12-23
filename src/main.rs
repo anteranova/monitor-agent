@@ -1417,7 +1417,15 @@ async fn ejecutar_agente() {
         }
     };
 
-    // 2) Una sola conexión HTTPS persistente bidireccional: por ella
+    // 2) El SQLite local se abre (y hace los cambios de esquema de
+    //    esta version) ANTES de conectar: asi, cuando el centro ve
+    //    esta version conectada, sus cambios ya estan hechos. Es lo
+    //    que permite al centro dar una actualizacion por buena solo
+    //    cuando la version nueva lleva unos segundos conectada, y
+    //    no borrar la anterior antes de tiempo.
+    let bd = abrir_bd();
+
+    // 3) Una sola conexión HTTPS persistente bidireccional: por ella
     //    suben métricas y respuestas de tasks (canal de salida) y
     //    bajan comandos (canal de comandos). Sin polling.
     let (tx_comandos, mut rx_comandos) =
@@ -1434,9 +1442,8 @@ async fn ejecutar_agente() {
         });
     }
 
-    // 3) Bucle de monitorización cada 10 segundos. Los servicios a
+    // 4) Bucle de monitorización cada 10 segundos. Los servicios a
     //    monitorizar se recuerdan en el SQLite local entre reinicios.
-    let bd = abrir_bd();
     let mut servicios = cargar_servicios(&bd);
     let mut aplicaciones_guardadas = cargar_aplicaciones(&bd);
     // Flag legado de antes de que la lista de aplicaciones viviera
