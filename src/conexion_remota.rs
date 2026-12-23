@@ -502,8 +502,18 @@ mod ssh {
         puerto: u16,
     ) -> Result<(), String> {
         let huella = Arc::new(Mutex::new(None));
+        // Sin inactivity_timeout de russh: cortaba a los 120 s
+        // mientras el usuario confirmaba la huella o escribía las
+        // credenciales (hay 5 min para eso) y en sesiones tranquilas.
+        // Los límites los ponen ESPERA_CREDENCIALES (5 min),
+        // INACTIVIDAD_MAX (15 min) y DURACION_MAX (60 min). El
+        // keepalive cada 30 s mantiene viva la conexión TCP;
+        // keepalive_max 0 = no desconectar si el sshd no contesta
+        // a los keepalive (algunos no lo hacen).
         let config = Arc::new(russh::client::Config {
-            inactivity_timeout: Some(Duration::from_secs(120)),
+            inactivity_timeout: None,
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 0,
             ..Default::default()
         });
         let mut sesion = tokio::time::timeout(

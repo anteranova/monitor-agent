@@ -117,15 +117,21 @@ struct ConfigRegistro { servidor: String, token_registro: String }
 
 fn ruta_registro() -> PathBuf { carpeta_datos().join("farant-registro.json") }
 
-fn guardar_registro(servidor: &str, token_registro: &str) {
-    let _ = std::fs::create_dir_all(carpeta_datos());
+fn guardar_registro(servidor: &str, token_registro: &str) -> Result<(), String> {
+    // El error se propaga: si el token no queda guardado, instalar
+    // el servicio solo crearía un servicio que nunca se registra.
+    std::fs::create_dir_all(carpeta_datos())
+        .map_err(|e| format!("no se pudo crear {}: {e}", carpeta_datos().display()))?;
     let datos = ConfigRegistro { servidor: servidor.to_string(), token_registro: token_registro.to_string() };
-    let _ = std::fs::write(ruta_registro(), serde_json::to_string_pretty(&datos).unwrap());
+    std::fs::write(ruta_registro(), serde_json::to_string_pretty(&datos).unwrap())
+        .map_err(|e| format!("no se pudo guardar el token de registro en {}: {e}",
+                             ruta_registro().display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(ruta_registro(), std::fs::Permissions::from_mode(0o600));
     }
+    Ok(())
 }
 
 fn leer_registro() -> Option<ConfigRegistro> {
@@ -318,6 +324,7 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
     let hostname = System::host_name().unwrap_or_else(|| "sin-nombre".into());
     let so = format!("{} {}", System::name().unwrap_or_default(), System::os_version().unwrap_or_default());
     let mut avisado = false;
+    let mut rechazos_auth: u64 = 0;
     loop {
         let resp = cliente.post(format!("{servidor}/api/agente/registro"))
             .json(&serde_json::json!({
@@ -347,9 +354,26 @@ async fn registrar(cliente: &reqwest::Client, servidor: &str, token_registro: &s
                 }
             }
             // Nunca parar: si el centro se reinicia o rechaza un
-            // momento, se reintenta cada 10 s hasta conectar.
-            Ok(resp) => eprintln!("El centro rechazó el registro ({}). Reintentando en 10 s…", resp.status()),
-            Err(e) => eprintln!("Sin conexión con el centro: {e}. Reintentando en 10 s…"),
+            // momento, se reintenta cada 10 s hasta conectar. Un
+            // 401/403 sostenido (token de registro caducado, ya
+            // usado o revocado) se avisa en claro la primera vez y
+            // luego cada ~5 min, sin llenar el log cada 10 s.
+            Ok(resp) => {
+                let codigo = resp.status();
+                if codigo.as_u16() == 401 || codigo.as_u16() == 403 {
+                    rechazos_auth += 1;
+                    if rechazos_auth == 1 || rechazos_auth % 30 == 0 {
+                        eprintln!("ERROR: el centro rechaza el token de registro ({codigo}, intento {rechazos_auth}). El token puede haber caducado, haberse usado ya o estar revocado: genera un enlace de instalación nuevo en Farant y vuelve a ejecutar el instalador. Se sigue reintentando cada 10 s.");
+                    }
+                } else {
+                    rechazos_auth = 0;
+                    eprintln!("El centro rechazó el registro ({codigo}). Reintentando en 10 s…");
+                }
+            }
+            Err(e) => {
+                rechazos_auth = 0;
+                eprintln!("Sin conexión con el centro: {e}. Reintentando en 10 s…");
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
@@ -568,11 +592,12 @@ fn desinstalar_servicio_systemd() {
     let unidades: Vec<String> = vec![unidad_propia];
     for unidad in &unidades {
         let servicio = unidad.trim_end_matches(".service");
-        match std::process::Command::new("systemctl").args(["disable", "--now", servicio]).output() {
-            Ok(salida) if salida.status.success() => {}
-            Ok(salida) => {
-                let texto = String::from_utf8_lossy(&salida.stderr).to_string();
-                eprintln!("No se pudo parar {servicio}: {}. Ejecuta el ejecutable con sudo.", texto.trim());
+        let mut comando = std::process::Command::new("systemctl");
+        comando.args(["disable", "--now", servicio]);
+        match ejecutar_con_limite(comando, 60) {
+            Ok((true, _)) => {}
+            Ok((false, texto)) => {
+                eprintln!("No se pudo parar {servicio}: {texto}. Ejecuta el ejecutable con sudo.");
                 std::process::exit(1);
             }
             Err(e) => { eprintln!("No se pudo ejecutar systemctl: {e}"); std::process::exit(1); }
@@ -583,7 +608,9 @@ fn desinstalar_servicio_systemd() {
         }
         println!("Servicio {servicio} desinstalado. Las demás versiones no se han tocado.");
     }
-    let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+    let mut comando = std::process::Command::new("systemctl");
+    comando.arg("daemon-reload");
+    let _ = ejecutar_con_limite(comando, 30);
     let _ = std::fs::remove_file(carpeta_datos().join("activo.json")); // resto del relevo de 0.5.8
     println!("La configuración y el histórico local se conservan.");
 }
@@ -630,6 +657,7 @@ fn main() {
         }
         // Ejecución normal en Linux: registrarse si trae token, crear el
         // servicio systemd de sí mismo, arrancarlo y cerrarse.
+        comprobar_instalacion_linux();
         tokio::runtime::Runtime::new().unwrap().block_on(registrar_si_hace_falta());
         instalar_servicio_systemd();
     }
@@ -647,18 +675,81 @@ fn unidad_systemd(exe: &std::path::Path) -> String {
         "[Unit]\nDescription=Farant Agent {VERSION}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=\"{ruta}\" --servicio\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n")
 }
 
+/// Comprobaciones previas a instalar en Linux, con error claro
+/// antes de tocar nada: root (el servicio y /etc/farant lo
+/// necesitan) y systemd en marcha. Avisos sin bloquear: ejecutable
+/// en /tmp (se limpia al reiniciar y el servicio quedaría roto) o
+/// en un sistema de archivos noexec. Nunca se mueve el ejecutable:
+/// se instala donde el usuario lo puso, como siempre.
+#[cfg(not(windows))]
+fn comprobar_instalacion_linux() {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("farant-agent"));
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("ERROR: el instalador de Farant necesita permisos de root para crear el servicio y guardar la configuración en {}. Ejecútalo con sudo:\n sudo {}",
+                  carpeta_datos().display(), exe.display());
+        std::process::exit(1);
+    }
+    // systemd en marcha deja /run/systemd/system; sin eso (contenedor,
+    // WSL sin systemd, otro init) systemctl no puede crear el servicio.
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        eprintln!("ERROR: no se detecta systemd en marcha en esta máquina, y el agente de Farant se instala como servicio systemd en Linux. Si es un contenedor o WSL, activa systemd o instala el agente en la máquina anfitriona.");
+        std::process::exit(1);
+    }
+    if exe.starts_with("/tmp") || exe.starts_with("/var/tmp") {
+        eprintln!("AVISO: el ejecutable está en {}, una carpeta temporal que se limpia al reiniciar: el servicio quedaría apuntando a un fichero que ya no existe. Mueve el ejecutable a una carpeta estable (por ejemplo /opt/farant o tu carpeta personal) y vuelve a ejecutarlo desde ahí; el servicio se instala donde tú lo pongas.",
+                  exe.display());
+    }
+    if !exe.exists() {
+        eprintln!("AVISO: el ejecutable {} ya no existe en esa ruta (¿se borró tras arrancar?): el servicio no podrá arrancar hasta que el fichero vuelva a estar ahí.",
+                  exe.display());
+    } else if montaje_noexec(&exe) {
+        eprintln!("AVISO: {} está en un sistema de archivos montado con noexec: systemd no podrá ejecutar el agente desde ahí. Mueve el ejecutable a una carpeta normal y vuelve a ejecutarlo desde ahí.", exe.display());
+    }
+}
+
+/// ¿La ruta cae en un montaje noexec? Se mira /proc/mounts y manda
+/// el punto de montaje más largo que sea prefijo de la ruta.
+#[cfg(not(windows))]
+fn montaje_noexec(ruta: &std::path::Path) -> bool {
+    let Ok(montajes) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let ruta = ruta.canonicalize().unwrap_or_else(|_| ruta.to_path_buf());
+    let mut mejor: Option<(usize, bool)> = None;
+    for linea in montajes.lines() {
+        let campos: Vec<&str> = linea.split_whitespace().collect();
+        if campos.len() < 4 { continue; }
+        // /proc/mounts escapa espacios como \040, etc.
+        let punto = campos[1].replace("\\040", " ")
+            .replace("\\011", "\t").replace("\\012", "\n")
+            .replace("\\134", "\\");
+        if ruta.starts_with(&punto) {
+            let noexec = campos[3].split(',').any(|o| o == "noexec");
+            if mejor.map(|(largo, _)| punto.len() >= largo).unwrap_or(true) {
+                mejor = Some((punto.len(), noexec));
+            }
+        }
+    }
+    mejor.map(|(_, noexec)| noexec).unwrap_or(false)
+}
+
 #[cfg(not(windows))]
 fn instalar_servicio_systemd() {
     let exe = std::env::current_exe().expect("ruta del ejecutable");
     {
+        // 0750: el ejecutable descargado lleva el token de registro
+        // incrustado, así que no debe poder leerlo cualquier usuario
+        // local. El dueño (quien lo descargó) y root (el servicio)
+        // siguen pudiendo ejecutarlo y borrarlo.
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o750));
     }
     // Migración: fuera la unidad sin versión de antes de 0.5.8. Otras
     // unidades versionadas se quedan corriendo: cada versión funciona
     // independiente y el centro prioriza la más alta.
-    let _ = std::process::Command::new("systemctl")
-        .args(["disable", "--now", "farant-agent"]).output();
+    let mut comando = std::process::Command::new("systemctl");
+    comando.args(["disable", "--now", "farant-agent"]);
+    let _ = ejecutar_con_limite(comando, 30);
     let _ = std::fs::remove_file("/etc/systemd/system/farant-agent.service");
     let nombre = nombre_servicio();
     let unidad = unidad_systemd(&exe);
@@ -666,10 +757,52 @@ fn instalar_servicio_systemd() {
         eprintln!("No se pudo crear el servicio: {e}. Ejecútalo con sudo.");
         std::process::exit(1);
     }
-    let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
-    match std::process::Command::new("systemctl").args(["enable", "--now", &nombre]).status() {
-        Ok(estado) if estado.success() => println!("Servicio {nombre} creado y arrancado. Ya queda corriendo como servicio."),
-        _ => { eprintln!("El servicio se creó pero no arrancó; revisa: systemctl status {nombre}"); std::process::exit(1); }
+    let mut comando = std::process::Command::new("systemctl");
+    comando.arg("daemon-reload");
+    let _ = ejecutar_con_limite(comando, 30);
+    let mut comando = std::process::Command::new("systemctl");
+    comando.args(["enable", "--now", &nombre]);
+    match ejecutar_con_limite(comando, 60) {
+        Ok((true, _)) => {}
+        Ok((false, texto)) => {
+            eprintln!("El servicio se creó pero no arrancó{}. Revisa: systemctl status {nombre}",
+                      if texto.is_empty() { String::new() }
+                      else { format!(": {texto}") });
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("El servicio se creó pero systemctl no terminó de arrancarlo: {e}. Revisa: systemctl status {nombre}");
+            std::process::exit(1);
+        }
+    }
+    // enable --now puede dar por bueno un proceso que muere al
+    // instante (Restart=always lo reintenta en bucle): se comprueba
+    // is-active unos segundos y se exige verlo activo dos veces.
+    let mut activo_seguido = 0;
+    let mut ultimo_estado = String::new();
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut comando = std::process::Command::new("systemctl");
+        comando.args(["is-active", &nombre]);
+        match ejecutar_con_limite_completo(comando, 10, 4096) {
+            Ok((_, salida, _)) => {
+                ultimo_estado = String::from_utf8_lossy(&salida).trim().to_string();
+            }
+            Err(_) => ultimo_estado = "desconocido".to_string(),
+        }
+        if ultimo_estado == "active" {
+            activo_seguido += 1;
+            if activo_seguido >= 2 { break; }
+        } else {
+            activo_seguido = 0;
+            if ultimo_estado == "failed" { break; }
+        }
+    }
+    if activo_seguido >= 2 {
+        println!("Servicio {nombre} creado y arrancado. Ya queda corriendo como servicio.");
+    } else {
+        eprintln!("ERROR: el servicio {nombre} se creó pero no queda en marcha (estado: {ultimo_estado}). Revisa el motivo con: systemctl status {nombre} y journalctl -u {nombre} -n 50");
+        std::process::exit(1);
     }
 }
 
@@ -700,14 +833,31 @@ fn token_registro_disponible() -> Option<String> {
 }
 
 async fn registrar_si_hace_falta() {
-    if leer_config().is_some() { return; }
+    if leer_config().is_some() {
+        // Ya hay un servidor configurado en esta máquina: un token
+        // nuevo (incrustado en la descarga o por argumento) NO se
+        // usa ni sustituye nada. Sin este aviso, reinstalar con el
+        // enlace de otro servidor/compartimento parecía funcionar
+        // y el agente seguía monitorizando el servidor anterior.
+        if token_registro_disponible().is_some() {
+            eprintln!("AVISO: esta máquina ya tiene una configuración de Farant guardada ({}), así que el token nuevo de este instalador NO se ha usado: el agente seguirá con el servidor ya configurado. Si querías registrar esta máquina como otro servidor o en otro compartimento, primero desinstala todo el agente (o borra la carpeta {}) y vuelve a ejecutar este instalador.",
+                      ruta_config().display(), carpeta_datos().display());
+        }
+        return;
+    }
     // El servicio esperara a la configuracion; aqui solo se deja guardado
-    // el token de registro (en Linux el ejecutable se copia y perderia el
-    // token incrustado).
+    // el token de registro (el ejecutable descargado lleva el token
+    // incrustado y el servicio corre con --servicio, sin token).
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
-    if let Some(token) = token_registro_disponible() {
-        guardar_registro(&servidor, &token);
-        println!("Token de registro guardado. El servicio se conectara y esperara a que configures el servidor en el panel.");
+    match token_registro_disponible() {
+        Some(token) => match guardar_registro(&servidor, &token) {
+            Ok(()) => println!("Token de registro guardado. El servicio se conectará y esperará a que configures el servidor en el panel."),
+            Err(e) => {
+                eprintln!("ERROR: {e}. No se instala el servicio: sin token guardado no podría registrarse. Ejecuta el instalador como administrador (en Linux, con sudo) y vuelve a intentarlo.");
+                std::process::exit(1);
+            }
+        },
+        None => eprintln!("AVISO: no hay configuración guardada ni token de registro (ni incrustado en la descarga ni como argumento): el servicio se instala pero no podrá registrarse hasta que ejecutes un instalador descargado desde Farant o pases el token como argumento."),
     }
 }
 
@@ -1086,13 +1236,14 @@ fn tipo_inicio_normalizado(original: &str) -> &'static str {
 /// servicios pero con el proceso corriendo.
 #[cfg(windows)]
 fn listar_servicios_sistema() -> serde_json::Value {
-    let salida = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-               "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,ProcessId | ConvertTo-Json -Compress"])
-        .output();
-    let Ok(salida) = salida else { return serde_json::json!([]) };
-    if !salida.status.success() { return serde_json::json!([]) }
-    let texto = String::from_utf8_lossy(&salida.stdout);
+    let mut comando = std::process::Command::new("powershell.exe");
+    comando.args(["-NoProfile", "-NonInteractive", "-Command",
+               "Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,ProcessId | ConvertTo-Json -Compress"]);
+    // Timeout duro: un PowerShell colgado no congela el ciclo.
+    let Ok((true, salida, _)) =
+        ejecutar_con_limite_completo(comando, 10, 8 * 1024 * 1024)
+    else { return serde_json::json!([]) };
+    let texto = String::from_utf8_lossy(&salida);
     let datos: serde_json::Value = serde_json::from_str(texto.trim())
         .unwrap_or_else(|_| serde_json::json!([]));
     // ConvertTo-Json devuelve objeto si solo hay un servicio.
@@ -1113,14 +1264,15 @@ fn listar_servicios_sistema() -> serde_json::Value {
 
 #[cfg(not(windows))]
 fn listar_servicios_sistema() -> serde_json::Value {
-    let salida = std::process::Command::new("systemctl")
-        .args(["show", "--all", "--type=service",
+    let mut comando = std::process::Command::new("systemctl");
+    comando.args(["show", "--all", "--type=service",
                "-p", "Id", "-p", "Description", "-p", "ActiveState",
-               "-p", "SubState", "-p", "UnitFileState", "-p", "MainPID"])
-        .output();
-    let Ok(salida) = salida else { return serde_json::json!([]) };
-    if !salida.status.success() { return serde_json::json!([]) }
-    let texto = String::from_utf8_lossy(&salida.stdout);
+               "-p", "SubState", "-p", "UnitFileState", "-p", "MainPID"]);
+    // Timeout duro: un systemctl colgado no congela el ciclo.
+    let Ok((true, salida, _)) =
+        ejecutar_con_limite_completo(comando, 8, 8 * 1024 * 1024)
+    else { return serde_json::json!([]) };
+    let texto = String::from_utf8_lossy(&salida);
     let mut lista = Vec::new();
     for bloque in texto.split("\n\n") {
         let mut campos = std::collections::HashMap::new();
@@ -1155,12 +1307,13 @@ fn listar_servicios_sistema() -> serde_json::Value {
     // podría arrancar. Se completa con los ficheros de unidad
     // instalados que no estén en la lista, como parados. Fuera
     // plantillas (nombre@.service) y alias (su destino ya va).
-    if let Ok(salida) = std::process::Command::new("systemctl")
-        .args(["list-unit-files", "--type=service", "--no-legend",
-               "--no-pager"])
-        .output() {
-        if salida.status.success() {
-            let texto = String::from_utf8_lossy(&salida.stdout);
+    let mut comando = std::process::Command::new("systemctl");
+    comando.args(["list-unit-files", "--type=service", "--no-legend",
+               "--no-pager"]);
+    if let Ok((true, salida, _)) =
+        ejecutar_con_limite_completo(comando, 8, 8 * 1024 * 1024) {
+        {
+            let texto = String::from_utf8_lossy(&salida);
             for linea in texto.lines() {
                 let mut partes = linea.split_whitespace();
                 let (Some(unidad), Some(estado_fichero)) =
@@ -1205,40 +1358,87 @@ fn nombre_servicio_controlable(nombre: &str) -> bool {
         || bajo == "farant")
 }
 
-/// Ejecuta un comando esperando como mucho `segundos`; si se pasa, lo
-/// mata y devuelve error. La salida se acota: es para enseñar el
-/// motivo si el sistema rechaza la acción, no un log.
-fn ejecutar_con_limite(mut comando: std::process::Command, segundos: u64)
-    -> Result<(bool, String), String> {
-    comando.stdout(std::process::Stdio::piped())
+/// Ejecuta un comando esperando como mucho `segundos`; si se pasa,
+/// lo mata y devuelve error. Devuelve (éxito, stdout, stderr)
+/// guardando como mucho `tope_bytes` de cada salida (el resto se
+/// drena y se descarta). Es la vía para systemctl/docker/pm2 y
+/// demás comandos del sistema: uno colgado no puede congelar el
+/// ciclo de 10 s ni el instalador. La salida se drena en hilos
+/// mientras corre: sin eso, un comando que escribe más que el
+/// búfer de la tubería (systemctl show --all, por ejemplo) se
+/// bloqueaba escribiendo y nosotros esperándolo.
+pub(crate) fn ejecutar_con_limite_completo(
+    mut comando: std::process::Command, segundos: u64, tope_bytes: usize)
+    -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    use std::io::Read;
+    comando.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut hijo = comando.spawn()
         .map_err(|e| format!("no se pudo ejecutar el comando del sistema: {e}"))?;
-    let inicio = std::time::Instant::now();
-    loop {
-        match hijo.try_wait() {
-            Ok(Some(estado)) => {
-                let salida = hijo.wait_with_output()
-                    .map_err(|e| format!("no se pudo leer la salida: {e}"))?;
-                let mut texto = String::from_utf8_lossy(&salida.stderr).trim().to_string();
-                if texto.is_empty() {
-                    texto = String::from_utf8_lossy(&salida.stdout).trim().to_string();
+    let drenar = |flujo: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(mut flujo) = flujo {
+            std::thread::spawn(move || {
+                let mut guardado: Vec<u8> = Vec::new();
+                let mut bufer = [0u8; 8192];
+                loop {
+                    match flujo.read(&mut bufer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let hueco = tope_bytes.saturating_sub(guardado.len());
+                            guardado.extend_from_slice(&bufer[..n.min(hueco)]);
+                        }
+                    }
                 }
-                return Ok((estado.success(),
-                           texto.chars().take(500).collect()));
-            }
+                let _ = tx.send(guardado);
+            });
+        } else {
+            let _ = tx.send(Vec::new());
+        }
+        rx
+    };
+    let rx_salida = drenar(hijo.stdout.take()
+        .map(|f| Box::new(f) as Box<dyn Read + Send>));
+    let rx_errores = drenar(hijo.stderr.take()
+        .map(|f| Box::new(f) as Box<dyn Read + Send>));
+    let inicio = std::time::Instant::now();
+    let estado = loop {
+        match hijo.try_wait() {
+            Ok(Some(estado)) => break estado,
             Ok(None) => {
-                if inicio.elapsed().as_secs() >= segundos {
+                if inicio.elapsed() >= std::time::Duration::from_secs(segundos) {
                     let _ = hijo.kill();
                     let _ = hijo.wait();
                     return Err(format!(
-                        "el sistema no ha terminado la acción en {segundos} segundos; comprueba el estado del servicio"));
+                        "el comando del sistema no ha terminado en {segundos} segundos y se ha cancelado"));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) => return Err(format!("no se pudo esperar al comando: {e}")),
         }
+    };
+    // Un nieto que herede la tubería podría dejar el hilo de drenado
+    // esperando: se espera como mucho 2 s por salida y si no, se
+    // sigue con lo que haya (el hilo muere al cerrarse la tubería).
+    let recoger = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_default()
+    };
+    Ok((estado.success(), recoger(rx_salida), recoger(rx_errores)))
+}
+
+/// Como ejecutar_con_limite_completo, pero devuelve solo un texto
+/// corto para enseñar el motivo si el sistema rechaza la acción.
+fn ejecutar_con_limite(comando: std::process::Command, segundos: u64)
+    -> Result<(bool, String), String> {
+    let (ok, salida, errores) =
+        ejecutar_con_limite_completo(comando, segundos, 64 * 1024)?;
+    let mut texto = String::from_utf8_lossy(&errores).trim().to_string();
+    if texto.is_empty() {
+        texto = String::from_utf8_lossy(&salida).trim().to_string();
     }
+    Ok((ok, texto.chars().take(500).collect()))
 }
 
 /// Parar, arrancar o reiniciar un servicio del sistema operativo.
@@ -1463,7 +1663,7 @@ async fn ejecutar_agente() {
             servicios.len(), aplicaciones_guardadas.len());
     }
     let mut sistema = System::new_all();
-    let usuarios = Users::new_with_refreshed_list();
+    let mut usuarios = Users::new_with_refreshed_list();
     let mut discos = Disks::new_with_refreshed_list();
     sistema.refresh_cpu_usage();
     sistema.refresh_processes(ProcessesToUpdate::All, true);
@@ -1473,6 +1673,9 @@ async fn ejecutar_agente() {
     loop {
         tokio::select! {
             _ = intervalo.tick() => {
+                // Usuarios del sistema al día: uno creado tras el
+                // arranque aparecía sin nombre en los procesos.
+                usuarios.refresh();
                 // Scripts programados (cada ciclo o cada X minutos):
                 // corren en su tarea, sin bloquear la monitorización.
                 scripts::revisar_programados();
@@ -1484,6 +1687,7 @@ async fn ejecutar_agente() {
                                 &mut aplicaciones_legado).await;
             }
             Some(comando) = rx_comandos.recv() => {
+                usuarios.refresh();
                 procesar_comando(&cfg, &tx_salida, &bd, &mut sistema, &usuarios, &discos,
                                  &mut servicios, &mut aplicaciones_guardadas,
                                  &mut aplicaciones_legado, &comando).await;
@@ -1507,6 +1711,7 @@ async fn conexion_persistente(
     use std::sync::atomic::Ordering;
     // El receptor de salida sobrevive a las reconexiones.
     let rx_salida = std::sync::Arc::new(tokio::sync::Mutex::new(rx_salida));
+    let mut rechazos_auth: u64 = 0;
     loop {
         // Sin timeout total: la conexion debe vivir indefinidamente.
         // Solo timeout de conexion inicial.
@@ -1528,6 +1733,7 @@ async fn conexion_persistente(
             .send().await;
         match envio {
             Ok(resp) if resp.status().is_success() => {
+                rechazos_auth = 0;
                 conectado.store(true, Ordering::Relaxed);
                 println!("Conexión persistente abierta con el centro.");
                 let mut flujo = resp.bytes_stream();
@@ -1569,12 +1775,32 @@ async fn conexion_persistente(
                     }
                 }
             }
-            Ok(resp) => eprintln!(
-                "La conexión persistente fue rechazada ({}).", resp.status()),
-            Err(e) => eprintln!("Sin conexión con el centro: {e}"),
+            Ok(resp) => {
+                let codigo = resp.status();
+                if codigo.as_u16() == 401 || codigo.as_u16() == 403 {
+                    // Token definitivo revocado o servidor borrado
+                    // en Farant: error visible la primera vez y
+                    // luego cada ~5 min, sin spam cada 10 s.
+                    rechazos_auth += 1;
+                    if rechazos_auth == 1 || rechazos_auth % 30 == 0 {
+                        eprintln!("ERROR: el centro rechaza el token de este servidor ({codigo}, intento {rechazos_auth}). El servidor puede haberse borrado en Farant o el token estar revocado: este agente ya no monitoriza nada. Para volver a registrarlo, desinstala todo (o borra {}) y ejecuta un instalador nuevo con un token nuevo. Se sigue reintentando cada 10 s.", ruta_config().display());
+                    }
+                } else {
+                    rechazos_auth = 0;
+                    eprintln!("La conexión persistente fue rechazada ({codigo}).");
+                }
+            }
+            Err(e) => {
+                rechazos_auth = 0;
+                eprintln!("Sin conexión con el centro: {e}");
+            }
         }
         conectado.store(false, Ordering::Relaxed);
-        eprintln!("Reintentando la conexión en 10 s…");
+        // Con rechazo de autenticación el aviso ya va espaciado:
+        // no repetir «reintentando» cada 10 s en el log.
+        if rechazos_auth == 0 {
+            eprintln!("Reintentando la conexión en 10 s…");
+        }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }
@@ -1855,28 +2081,56 @@ async fn tarea_actualizar_agente(cfg: &Config, comando: &serde_json::Value) -> s
     }
     // Junto a este ejecutable, en la carpeta que eligió el usuario.
     // Si no se puede escribir ahí se devuelve el error: nunca se
-    // guarda en otra carpeta por nuestra cuenta.
+    // guarda en otra carpeta por nuestra cuenta. Escritura atómica:
+    // temporal en la misma carpeta, fsync y renombrado, para que un
+    // corte a mitad no deje un ejecutable truncado con el nombre
+    // bueno (que luego el centro daría por instalado).
     let destino = ruta_ejecutable_version(version);
-    if let Err(e) = std::fs::write(&destino, &binario) {
-        return serde_json::json!({"ok": false, "error": format!("no se pudo guardar en {}: {e}", destino.display())});
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o755));
+    let temporal = destino.with_file_name(format!(
+        "{}.tmp-{}", nombre_ejecutable(version), std::process::id()));
+    let guardar = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut fichero = std::fs::File::create(&temporal)
+            .map_err(|e| format!("no se pudo guardar en {}: {e}", destino.display()))?;
+        fichero.write_all(&binario)
+            .map_err(|e| format!("no se pudo guardar en {}: {e}", destino.display()))?;
+        fichero.sync_all()
+            .map_err(|e| format!("no se pudo guardar en {}: {e}", destino.display()))?;
+        drop(fichero);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporal,
+                std::fs::Permissions::from_mode(0o750));
+        }
+        std::fs::rename(&temporal, &destino)
+            .map_err(|e| format!("no se pudo guardar en {}: {e}", destino.display()))?;
+        // Fsync de la carpeta: que el renombrado sobreviva a un corte.
+        #[cfg(unix)]
+        if let Some(carpeta) = destino.parent() {
+            if let Ok(dir) = std::fs::File::open(carpeta) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = guardar {
+        let _ = std::fs::remove_file(&temporal);
+        return serde_json::json!({"ok": false, "error": e});
     }
     // Ejecutarlo instala su servicio versionado y se cierra; esta
     // versión sigue corriendo y el centro priorizará la nueva.
-    match std::process::Command::new(&destino).output() {
-        Ok(salida) if salida.status.success() => {
+    // Timeout duro: un instalador colgado no deja el task en curso
+    // para siempre.
+    match ejecutar_con_limite(std::process::Command::new(&destino), 120) {
+        Ok((true, _)) => {
             registrar_ejecutable(version, &destino);
             println!("Actualización: servicio de la versión {version} instalado en {}.", destino.display());
             serde_json::json!({"ok": true, "version": version, "ruta": destino.display().to_string(),
                 "detalle": format!("descargado junto al ejecutable actual en {}, checksum verificado y servicio instalado", destino.display())})
         }
-        Ok(salida) => serde_json::json!({"ok": false, "version": version,
-            "error": format!("el instalador de {version} falló: {}",
-                String::from_utf8_lossy(&salida.stderr).trim())}),
+        Ok((false, texto)) => serde_json::json!({"ok": false, "version": version,
+            "error": format!("el instalador de {version} falló: {texto}")}),
         Err(e) => serde_json::json!({"ok": false, "version": version,
             "error": format!("no se pudo ejecutar el instalador: {e}")}),
     }
@@ -1923,11 +2177,14 @@ fn desinstalar_servicio_directo(version: &str) -> bool {
     {
         let unidad = format!("/etc/systemd/system/farant-agent-{version}.service");
         if !std::path::Path::new(&unidad).exists() { return true; }
-        let _ = std::process::Command::new("systemctl")
-            .args(["disable", "--now", &format!("farant-agent-{version}")]).output();
+        let mut comando = std::process::Command::new("systemctl");
+        comando.args(["disable", "--now", &format!("farant-agent-{version}")]);
+        let _ = ejecutar_con_limite(comando, 60);
         let borrada = std::fs::remove_file(&unidad).is_ok()
             || !std::path::Path::new(&unidad).exists();
-        let _ = std::process::Command::new("systemctl").arg("daemon-reload").output();
+        let mut comando = std::process::Command::new("systemctl");
+        comando.arg("daemon-reload");
+        let _ = ejecutar_con_limite(comando, 30);
         borrada
     }
 }
@@ -2009,8 +2266,10 @@ fn tarea_desinstalar_agente(comando: &serde_json::Value) -> serde_json::Value {
     // directamente. Después borrar todas las copias del ejecutable.
     let mut desinstalado = false;
     if exe.exists() {
-        desinstalado = std::process::Command::new(&exe).arg("--uninstall").output()
-            .map(|s| s.status.success()).unwrap_or(false);
+        let mut comando = std::process::Command::new(&exe);
+        comando.arg("--uninstall");
+        desinstalado = ejecutar_con_limite(comando, 60)
+            .map(|(ok, _)| ok).unwrap_or(false);
     }
     if !desinstalado {
         desinstalado = desinstalar_servicio_directo(version);

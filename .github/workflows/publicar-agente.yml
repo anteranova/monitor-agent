@@ -20,7 +20,10 @@ concurrency:
 
 jobs:
   build-and-publish:
-    runs-on: ubuntu-latest
+    # Fijo a 22.04: el binario Linux hereda el suelo de glibc del
+    # runner (22.04 = glibc 2.35); con ubuntu-latest subiría solo
+    # al cambiar la imagen y dejaría fuera distros soportadas.
+    runs-on: ubuntu-22.04
     steps:
       - name: Check out
         uses: actions/checkout@v4

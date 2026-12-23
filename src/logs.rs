@@ -365,6 +365,21 @@ pub async fn subir_log(servidor: &str, token: &str, url_subida: &str,
 /// Tope de lectura por fichero y ciclo: un log que crece de golpe no
 /// bloquea el canal; lo que sobre se lee en el ciclo siguiente.
 const TOPE_LECTURA_CICLO: u64 = 4 * 1024 * 1024;
+/// Tope global por monitor y escaneo: con un patrón que casa 200
+/// ficheros, 4 MB por fichero serían cientos de MB en memoria de
+/// una vez. Lo que pase del tope se lee en el siguiente escaneo
+/// (las posiciones de esos ficheros no avanzan).
+const TOPE_LECTURA_MONITOR: u64 = 8 * 1024 * 1024;
+
+/// ¿Es un fichero comprimido/rotado binario? En el escaneo de
+/// bloques se excluye: leer un .gz como texto no encuentra nada y
+/// solo gasta memoria y CPU. El visor de logs sí puede abrirlo si
+/// el usuario lo elige (verá binario, pero es su elección).
+fn es_comprimido(ruta: &str) -> bool {
+    let baja = ruta.to_lowercase();
+    [".gz", ".xz", ".bz2", ".zst", ".zip", ".7z", ".lz4", ".br"]
+        .iter().any(|ext| baja.ends_with(ext))
+}
 const MAX_MONITORES: i64 = 100;
 const MAX_BLOQUES_POR_MONITOR: i64 = 100;
 
@@ -853,7 +868,7 @@ pub fn borrar_bloque(bd: &rusqlite::Connection,
 /// líneas terminadas; la parcial final se espera al ciclo siguiente,
 /// salvo que sea enorme y haya que avanzar para no atascarse).
 fn leer_lineas_nuevas(bd: &rusqlite::Connection, monitor_id: &str,
-                      fichero: &FicheroLog) -> String {
+                      fichero: &FicheroLog, presupuesto: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let ruta = Path::new(&fichero.ruta);
     let identidad = identidad_fichero(ruta);
@@ -885,7 +900,9 @@ fn leer_lineas_nuevas(bd: &rusqlite::Connection, monitor_id: &str,
     if archivo.seek(SeekFrom::Start(desde)).is_err() {
         return String::new();
     }
-    let a_leer = (fichero.tamano - desde).min(TOPE_LECTURA_CICLO);
+    let a_leer = (fichero.tamano - desde)
+        .min(TOPE_LECTURA_CICLO).min(presupuesto);
+    if a_leer == 0 { return String::new(); }
     let mut bufer = vec![0u8; a_leer as usize];
     let leidos = archivo.read(&mut bufer).unwrap_or(0);
     bufer.truncate(leidos);
@@ -977,6 +994,10 @@ fn escanear_uno(bd: &rusqlite::Connection, monitor: &MonitorLog,
             return;
         };
         let Ok(ficheros) = listar_ficheros(&ubicacion) else { return };
+        // Fuera comprimidos del escaneo (rotados .gz y similares):
+        // como texto no casan ningún bloque.
+        let ficheros: Vec<FicheroLog> = ficheros.into_iter()
+            .filter(|f| !es_comprimido(&f.ruta)).collect();
         // Posiciones de ficheros que ya no siguen la estructura
         // (rotados fuera del patrón): fuera, para no acumular filas.
         if let Ok(mut stmt) = bd.prepare(
@@ -995,8 +1016,13 @@ fn escanear_uno(bd: &rusqlite::Connection, monitor: &MonitorLog,
             }
         }
         let mut texto_nuevo = String::new();
+        let mut presupuesto = TOPE_LECTURA_MONITOR;
         for fichero in &ficheros {
-            texto_nuevo.push_str(&leer_lineas_nuevas(bd, &monitor.id, fichero));
+            if presupuesto == 0 { break; }
+            let leido = leer_lineas_nuevas(bd, &monitor.id, fichero,
+                                           presupuesto);
+            presupuesto = presupuesto.saturating_sub(leido.len() as u64);
+            texto_nuevo.push_str(&leido);
         }
         if texto_nuevo.is_empty() { return; }
         for bloque in bloques_monitor {

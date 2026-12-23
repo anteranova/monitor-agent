@@ -87,12 +87,19 @@ pub fn parsear_jlist(salida: &str) -> Vec<ProcesoPm2> {
 /// Procesos del PM2 local. Error claro si el comando no está o
 /// PM2 no responde.
 pub fn listar() -> Result<Vec<ProcesoPm2>, String> {
-    let salida = std::process::Command::new("pm2")
-        .arg("jlist")
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar el comando pm2: {e}"))?;
-    if !salida.status.success() {
-        let detalle = String::from_utf8_lossy(&salida.stderr);
+    let mut comando = std::process::Command::new("pm2");
+    comando.arg("jlist");
+    // Timeout duro de 8 s: un pm2 colgado no puede congelar el
+    // ciclo de 10 s.
+    let (ok, salida, errores) =
+        crate::ejecutar_con_limite_completo(comando, 8, 8 * 1024 * 1024)
+            .map_err(|e| if e.contains("os error 2") {
+                "PM2 no está instalado en este servidor (no se encuentra el comando pm2).".to_string()
+            } else {
+                format!("PM2 no responde: {e}")
+            })?;
+    if !ok {
+        let detalle = String::from_utf8_lossy(&errores);
         let primera = detalle.lines().next().unwrap_or("").trim();
         return Err(if primera.is_empty() {
             "PM2 no responde.".to_string()
@@ -100,7 +107,7 @@ pub fn listar() -> Result<Vec<ProcesoPm2>, String> {
             format!("PM2 no responde: {primera}")
         });
     }
-    Ok(parsear_jlist(&String::from_utf8_lossy(&salida.stdout)))
+    Ok(parsear_jlist(&String::from_utf8_lossy(&salida)))
 }
 
 /// Nombres seleccionados en la configuración de la aplicación

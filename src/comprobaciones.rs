@@ -129,7 +129,16 @@ fn programacion_json(tipo: &str, segundos: i64) -> Value {
 }
 
 fn nuevo_id(prefijo: &str) -> String {
-    format!("{prefijo}{}", chrono::Utc::now().timestamp_millis())
+    // No solo milisegundos: dos guardados en el mismo ms (o un
+    // reloj que retrocede) pisaban el id anterior. Contador del
+    // proceso + pid + nanosegundos lo hacen único en la práctica.
+    static CONTADOR: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let n = CONTADOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{prefijo}{nanos:x}-{}-{n}", std::process::id())
 }
 
 fn id_valido(id: &str) -> bool {

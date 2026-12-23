@@ -136,9 +136,15 @@ async fn ping(destino: &str, opciones: &Value) -> Value {
         if familia == "4" || familia == "6" { cmd.arg(format!("-{familia}")); }
     }
     cmd.arg(&host);
+    // Si el timeout cancela, el proceso ping muere con él.
+    cmd.kill_on_drop(true);
     let limite = Duration::from_millis(paquetes * (espera_ms + 1000) + 5000);
     let salida = match tokio::time::timeout(limite, cmd.output()).await {
         Ok(Ok(s)) => s,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound =>
+            return json!({"ok": false,
+            "error": "ping no está instalado en este servidor (falta el comando ping). En Debian/Ubuntu se instala con: apt install iputils-ping; en RHEL/Fedora: dnf install iputils.",
+            "ips": ips_json(&ips), "dns_ms": dns_ms}),
         Ok(Err(e)) => return json!({"ok": false,
             "error": format!("no se pudo ejecutar ping en este servidor: {e}"),
             "ips": ips_json(&ips), "dns_ms": dns_ms}),
@@ -277,37 +283,68 @@ async fn webservice(destino: &str, opciones: &Value) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": e}),
     };
+    // Se prueba cada IP resuelta (máx. 4), como en telnet: si la
+    // primera está caída (p. ej. IPv6 roto) pero otra responde, la
+    // llamada va a la que responde, fijándola con resolve().
     let tcp_inicio = Instant::now();
-    let tcp = tokio::time::timeout(Duration::from_secs(10),
-        tokio::net::TcpStream::connect(SocketAddr::new(ips[0], puerto))).await;
-    let tcp_ms = tcp_inicio.elapsed().as_millis() as u64;
-    if !matches!(tcp, Ok(Ok(_))) {
-        return json!({"ok": false,
-            "error": format!("no se pudo conectar por TCP a {host}:{puerto}"),
-            "ips": ips_json(&ips), "dns_ms": dns_ms, "tcp_ms": tcp_ms});
+    let mut ip_elegida: Option<IpAddr> = None;
+    let mut intentos_tcp = Vec::new();
+    for ip in ips.iter().take(4) {
+        let intento = tokio::time::timeout(Duration::from_secs(5),
+            tokio::net::TcpStream::connect(SocketAddr::new(*ip, puerto))).await;
+        match intento {
+            Ok(Ok(_)) => {
+                intentos_tcp.push(json!({"ip": ip.to_string(), "ok": true}));
+                ip_elegida = Some(*ip);
+                break;
+            }
+            _ => intentos_tcp.push(json!({"ip": ip.to_string(), "ok": false})),
+        }
     }
-
-    let cliente = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_s))
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(!verificar)
-        .user_agent("Farant/1.0 (monitorizacion)")
-        .build() {
-        Ok(c) => c,
-        Err(e) => return json!({"ok": false, "error": format!("{e}: {:?}", std::error::Error::source(&e))}),
+    let tcp_ms = tcp_inicio.elapsed().as_millis() as u64;
+    let Some(ip_elegida) = ip_elegida else {
+        return json!({"ok": false,
+            "error": format!("no se pudo conectar por TCP a {host}:{puerto} en ninguna de las IP resueltas"),
+            "ips": ips_json(&ips), "dns_ms": dns_ms, "tcp_ms": tcp_ms,
+            "intentos": intentos_tcp});
     };
 
-    // Cadena manual de redirecciones para poder mostrarla.
+    // Cadena manual de redirecciones para poder mostrarla. El
+    // método, el cuerpo y las cabeceras evolucionan con cada salto
+    // como manda HTTP: 301/302/303 convierten POST en GET sin
+    // cuerpo, y las cabeceras sensibles (Authorization, Cookie,
+    // claves API…) no viajan a otro host ni bajan de https a http.
     let mut actual = parsed.clone();
+    let mut metodo_actual = metodo.clone();
+    let mut cuerpo_actual = cuerpo.clone();
+    let mut cabeceras_actuales = cabeceras.clone();
     let mut cadena = Vec::new();
     let mut respuesta_final = None;
     for salto in 0..=10 {
         let inicio = Instant::now();
+        // Cliente por salto para fijar la IP que respondió solo en
+        // el host inicial (con el puerto de este salto).
+        let mut constructor = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_s))
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(!verificar)
+            .user_agent("Farant/1.0 (monitorizacion)");
+        if actual.host_str() == Some(host.as_str())
+            && host.parse::<IpAddr>().is_err() {
+            constructor = constructor.resolve(&host, SocketAddr::new(
+                ip_elegida,
+                actual.port_or_known_default().unwrap_or(puerto)));
+        }
+        let cliente = match constructor.build() {
+            Ok(c) => c,
+            Err(e) => return json!({"ok": false, "error": format!("{e}: {:?}", std::error::Error::source(&e))}),
+        };
         let mut peticion = cliente.request(
-            reqwest::Method::from_bytes(metodo.as_bytes()).unwrap(),
-            actual.clone()).headers(cabeceras.clone());
-        if !cuerpo.is_empty() && metodo != "GET" && metodo != "HEAD" {
-            peticion = peticion.body(cuerpo.clone());
+            reqwest::Method::from_bytes(metodo_actual.as_bytes()).unwrap(),
+            actual.clone()).headers(cabeceras_actuales.clone());
+        if !cuerpo_actual.is_empty()
+            && metodo_actual != "GET" && metodo_actual != "HEAD" {
+            peticion = peticion.body(cuerpo_actual.clone());
         }
         let resp = match peticion.send().await {
             Ok(r) => r,
@@ -325,6 +362,7 @@ async fn webservice(destino: &str, opciones: &Value) -> Value {
             .and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         cadena.push(json!({
             "url": actual.to_string(),
+            "metodo": metodo_actual,
             "codigo": estado.as_u16(),
             "ms": ms,
             "ubicacion": ubicacion,
@@ -338,8 +376,36 @@ async fn webservice(destino: &str, opciones: &Value) -> Value {
                         "dns_ms": dns_ms, "tcp_ms": tcp_ms});
                 }
                 match actual.join(loc) {
-                    Ok(siguiente) => { actual = siguiente; continue; }
-                    Err(_) => return json!({"ok": false,
+                    Ok(siguiente)
+                        if siguiente.scheme() == "http"
+                            || siguiente.scheme() == "https" => {
+                        let cambia_host =
+                            siguiente.host_str() != actual.host_str();
+                        let baja_a_http = actual.scheme() == "https"
+                            && siguiente.scheme() == "http";
+                        if cambia_host || baja_a_http {
+                            cabeceras_actuales.retain(|nombre, _|
+                                !cabecera_sensible(nombre.as_str()));
+                        }
+                        if cambia_host {
+                            cabeceras_actuales
+                                .remove(reqwest::header::HOST);
+                        }
+                        let (nuevo_metodo, sin_cuerpo) =
+                            metodo_tras_redireccion(
+                                estado.as_u16(), &metodo_actual);
+                        metodo_actual = nuevo_metodo;
+                        if sin_cuerpo {
+                            cuerpo_actual.clear();
+                            cabeceras_actuales
+                                .remove(reqwest::header::CONTENT_TYPE);
+                            cabeceras_actuales
+                                .remove(reqwest::header::CONTENT_LENGTH);
+                        }
+                        actual = siguiente;
+                        continue;
+                    }
+                    _ => return json!({"ok": false,
                         "error": format!("redirección no válida: {loc}"),
                         "cadena": cadena}),
                 }
@@ -400,6 +466,9 @@ async fn webservice(destino: &str, opciones: &Value) -> Value {
         "resumen": format!("{metodo} → {codigo} en {} ms",
             cadena.last().and_then(|c| c["ms"].as_u64()).unwrap_or(0)),
         "url_final": actual.to_string(),
+        "metodo_final": metodo_actual,
+        "ip_conectada": ip_elegida.to_string(),
+        "intentos": intentos_tcp,
         "codigo": codigo,
         "codigo_ok": codigo_ok,
         "texto_ok": texto_ok,
@@ -413,6 +482,30 @@ async fn webservice(destino: &str, opciones: &Value) -> Value {
         "cuerpo": recortar(&texto_cuerpo, 4000),
         "avisos": avisos,
     })
+}
+
+/// Cabecera que no debe reenviarse a otro host en una redirección:
+/// credenciales y claves. Authorization/Cookie son las clásicas;
+/// también cualquier nombre con token/secret/password o acabado en
+/// -key (x-api-key y similares).
+fn cabecera_sensible(nombre: &str) -> bool {
+    let n = nombre.to_lowercase();
+    matches!(n.as_str(),
+        "authorization" | "cookie" | "proxy-authorization"
+        | "x-api-key" | "api-key" | "x-auth-token" | "x-access-token")
+        || n.contains("token") || n.contains("secret")
+        || n.contains("password") || n.ends_with("-key")
+}
+
+/// Método tras una redirección y si se pierde el cuerpo:
+/// 303 convierte todo (menos HEAD) en GET; 301/302 convierten
+/// POST en GET, como hacen los navegadores; 307/308 conservan.
+fn metodo_tras_redireccion(codigo: u16, metodo: &str) -> (String, bool) {
+    match codigo {
+        303 if metodo != "HEAD" => ("GET".to_string(), true),
+        301 | 302 if metodo == "POST" => ("GET".to_string(), true),
+        _ => (metodo.to_string(), false),
+    }
 }
 
 fn error_reqwest(e: &reqwest::Error) -> String {
@@ -697,18 +790,39 @@ async fn https(destino: &str, opciones: &Value) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    let ip = ips[0];
-
-    // Primero con verificación real; si falla, otra vez capturando
-    // la cadena para poder enseñar el certificado igualmente.
-    let verificado = handshake_tls(ip, puerto, &sni, &ruta, true).await;
-    let (tls, valido, error_verificacion) = match verificado {
-        Ok(t) => (t, true, Value::Null),
-        Err(e) => match handshake_tls(ip, puerto, &sni, &ruta, false).await {
-            Ok(t) => (t, false, json!(e)),
-            Err(e2) => return json!({"ok": false, "error": e2,
-                "ips": ips_json(&ips), "dns_ms": dns_ms}),
-        },
+    // Se prueba cada IP resuelta (máx. 4), como en telnet: una IP
+    // caída no debe dar el HTTPS por caído si otra responde. En
+    // cada una, primero con verificación real; si el certificado
+    // no verifica, otra vez capturando la cadena para poder
+    // enseñarlo igualmente, y se sigue probando por si otra IP sí
+    // presenta un certificado válido.
+    let mut elegido: Option<(IpAddr, ResultadoTls, bool, Value)> = None;
+    let mut ultimo_error = String::new();
+    for ip in ips.iter().take(4) {
+        match handshake_tls(*ip, puerto, &sni, &ruta, true).await {
+            Ok(t) => {
+                elegido = Some((*ip, t, true, Value::Null));
+                break;
+            }
+            Err(e) if e.starts_with("certificado o TLS rechazado") => {
+                match handshake_tls(*ip, puerto, &sni, &ruta, false).await {
+                    Ok(t) => {
+                        if elegido.is_none() {
+                            elegido = Some((*ip, t, false, json!(e)));
+                        }
+                    }
+                    Err(e2) => ultimo_error = e2,
+                }
+            }
+            Err(e) => ultimo_error = e,
+        }
+    }
+    let Some((ip, tls, valido, error_verificacion)) = elegido else {
+        return json!({"ok": false,
+            "error": if ultimo_error.is_empty() {
+                "no se pudo conectar por TLS en ninguna de las IP resueltas".to_string()
+            } else { ultimo_error },
+            "ips": ips_json(&ips), "dns_ms": dns_ms});
     };
     let certificados: Vec<Value> = tls.cadena.iter()
         .map(|der| info_certificado(der)).collect();
@@ -759,6 +873,7 @@ async fn https(destino: &str, opciones: &Value) -> Value {
         "puerto": puerto,
         "sni": sni,
         "ips": ips_json(&ips),
+        "ip_conectada": ip.to_string(),
         "dns_ms": dns_ms,
         "handshake_ms": tls.ms,
         "version_tls": tls.version,
@@ -921,10 +1036,16 @@ fn puertos_en_escucha() -> Result<HashSet<(String, u16)>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let salida = std::process::Command::new("netstat")
-            .args(["-ano"]).output()
+        let mut comando = std::process::Command::new("netstat");
+        comando.args(["-ano"]);
+        // Timeout duro: un netstat colgado no congela el ciclo.
+        let (ok, salida, _) = crate::ejecutar_con_limite_completo(
+            comando, 8, 8 * 1024 * 1024)
             .map_err(|e| format!("no se pudo ejecutar netstat: {e}"))?;
-        let texto = String::from_utf8_lossy(&salida.stdout);
+        if !ok {
+            return Err("netstat ha fallado al leer los puertos".into());
+        }
+        let texto = String::from_utf8_lossy(&salida);
         let mut conjunto = HashSet::new();
         for linea in texto.lines() {
             let campos: Vec<&str> = linea.split_whitespace().collect();
@@ -1230,6 +1351,31 @@ mod pruebas {
         assert!(!host_valido("ejemplo.com; rm -rf /"));
         assert!(!host_valido("con espacio.com"));
         assert!(!host_valido(""));
+    }
+
+    #[test]
+    fn redirecciones_no_filtran_credenciales_ni_repiten_post() {
+        assert!(cabecera_sensible("Authorization"));
+        assert!(cabecera_sensible("Cookie"));
+        assert!(cabecera_sensible("X-Api-Key"));
+        assert!(cabecera_sensible("x-access-token"));
+        assert!(!cabecera_sensible("Accept"));
+        assert!(!cabecera_sensible("Content-Type"));
+        // 301/302/303: POST pasa a GET sin cuerpo.
+        for codigo in [301, 302, 303] {
+            assert_eq!(metodo_tras_redireccion(codigo, "POST"),
+                       ("GET".to_string(), true));
+        }
+        // 303 convierte también PUT; HEAD se queda HEAD.
+        assert_eq!(metodo_tras_redireccion(303, "PUT"),
+                   ("GET".to_string(), true));
+        assert_eq!(metodo_tras_redireccion(303, "HEAD"),
+                   ("HEAD".to_string(), false));
+        // 307/308 conservan método y cuerpo.
+        for codigo in [307, 308] {
+            assert_eq!(metodo_tras_redireccion(codigo, "POST"),
+                       ("POST".to_string(), false));
+        }
     }
 
     #[test]

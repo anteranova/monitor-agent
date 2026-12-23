@@ -277,10 +277,20 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
         return error(&format!("no se pudo crear la carpeta de scripts: {e}"));
     }
     proteger(carpeta, true);
+    // Un .sh con saltos CRLF (editado en Windows) falla en /bin/sh
+    // con errores crípticos (\r pegado a cada comando): se guarda
+    // con LF. El checksum del descriptor sigue siendo el del
+    // contenido subido, que es el que conoce el centro.
+    let contenido_guardar: std::borrow::Cow<'_, str> =
+        if sistema == "linux" && contenido.contains("\r\n") {
+            std::borrow::Cow::Owned(contenido.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(&contenido)
+        };
     // Escritura atómica: temporal y renombrado, nunca a medias.
     let destino = carpeta.join(format!("{id}.{}", extension(&sistema)));
     let temporal = carpeta.join(format!("{id}.tmp"));
-    if let Err(e) = std::fs::write(&temporal, contenido.as_bytes()) {
+    if let Err(e) = std::fs::write(&temporal, contenido_guardar.as_bytes()) {
         return error(&format!("no se pudo guardar el script: {e}"));
     }
     proteger(&temporal, false);
@@ -323,7 +333,7 @@ fn subir_en(carpeta: &Path, comando: &serde_json::Value) -> serde_json::Value {
         descripcion: descripcion.chars().take(500).collect(),
         sistema,
         checksum,
-        tamano: contenido.len(),
+        tamano: contenido_guardar.len(),
         tiempo_max_seg,
         programacion,
         proxima_ejecucion: proxima,
@@ -551,6 +561,10 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
     }, false);
 
     let mut comando = comando_script(&script.sistema, ruta);
+    // Carpeta de trabajo: la de scripts, no la del servicio
+    // (systemd: /; Windows: System32), para que las rutas
+    // relativas del script signifiquen algo estable.
+    comando.current_dir(carpeta);
     comando.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -592,14 +606,15 @@ async fn ejecutar_interno(carpeta: &Path, script: &ScriptLocal, ruta: &Path,
             if estado == "ok" && codigo != Some(0) {
                 estado = "error";
             }
-            let (stdout, truncada_std) = match salida_std {
-                Some(tarea) => tarea.await.unwrap_or_default(),
-                None => (Vec::new(), false),
-            };
-            let (stderr, truncada_err) = match salida_err {
-                Some(tarea) => tarea.await.unwrap_or_default(),
-                None => (Vec::new(), false),
-            };
+            // El principal ya salió, pero un hijo en segundo plano
+            // puede heredar las tuberías y no cerrarlas nunca: sin
+            // tope, la ejecución quedaba «en curso» para siempre.
+            // Gracia corta para drenar y, si sigue abierta, se mata
+            // el grupo entero y se deja de esperar la salida.
+            let (stdout, truncada_std) =
+                recoger_salida(salida_std, pid).await;
+            let (stderr, truncada_err) =
+                recoger_salida(salida_err, pid).await;
             (estado.to_string(), codigo, stdout, stderr,
              truncada_std || truncada_err)
         }
@@ -746,6 +761,31 @@ fn comando_script(sistema: &str, ruta: &Path) -> tokio::process::Command {
         let mut comando = tokio::process::Command::new("/bin/sh");
         comando.arg(ruta);
         comando
+    }
+}
+
+/// Recoge la salida drenada con tope: 2 s de gracia tras salir el
+/// proceso principal; si la tubería sigue abierta (hijo en segundo
+/// plano que la heredó), mata el grupo y espera otros 2 s como
+/// mucho. Nunca deja la ejecución colgada esperando un EOF.
+async fn recoger_salida(
+    tarea: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    pid: Option<u32>,
+) -> (Vec<u8>, bool) {
+    let Some(mut tarea) = tarea else { return (Vec::new(), false) };
+    let gracia = std::time::Duration::from_secs(2);
+    match tokio::time::timeout(gracia, &mut tarea).await {
+        Ok(resultado) => resultado.unwrap_or_default(),
+        Err(_) => {
+            matar_proceso(pid).await;
+            match tokio::time::timeout(gracia, &mut tarea).await {
+                Ok(resultado) => resultado.unwrap_or_default(),
+                Err(_) => {
+                    tarea.abort();
+                    (Vec::new(), true)
+                }
+            }
+        }
     }
 }
 
@@ -992,6 +1032,50 @@ mod tests {
         assert!(!en_curso().lock().unwrap().contains_key(id));
         assert_eq!(salidas_automaticas_en(&carpeta)[0]
             ["ultima_automatica"]["fecha"], fecha);
+    }
+
+    #[tokio::test]
+    async fn hijo_en_segundo_plano_no_cuelga_la_ejecucion() {
+        if cfg!(windows) { return; }
+        let carpeta = carpeta_temporal("hijo-fondo");
+        let id = "99999999-9999-9999-9999-999999999999";
+        // El hijo hereda stdout y duerme 30 s: la ejecución debe
+        // terminar al salir el principal (gracia de drenado), no
+        // quedarse en curso hasta que el hijo muera.
+        let contenido = "sleep 30 & echo hola";
+        assert_eq!(subir_en(&carpeta, &comando_subida(id, contenido))["ok"], true);
+        assert_eq!(ejecutar_en(&carpeta, id, "manual")["ok"], true);
+        for _ in 0..200 {
+            if !en_curso().lock().unwrap().contains_key(id) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!en_curso().lock().unwrap().contains_key(id),
+                "la ejecución no debe quedar en curso");
+        let salida = ver_salida_en(&carpeta, id);
+        assert_eq!(salida["ultima_ejecucion"]["estado"], "ok");
+        assert!(salida["salida"].as_str().unwrap().contains("hola"));
+    }
+
+    #[tokio::test]
+    async fn crlf_se_normaliza_y_el_cwd_es_la_carpeta_de_scripts() {
+        if cfg!(windows) { return; }
+        let carpeta = carpeta_temporal("crlf-cwd");
+        let id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let contenido = "echo hola\r\nbasename \"$PWD\"\r\n";
+        assert_eq!(subir_en(&carpeta, &comando_subida(id, contenido))["ok"], true);
+        let guardado = std::fs::read_to_string(carpeta.join(format!("{id}.sh"))).unwrap();
+        assert!(!guardado.contains('\r'), "sin CR en el .sh guardado");
+        assert_eq!(ejecutar_en(&carpeta, id, "manual")["ok"], true);
+        for _ in 0..100 {
+            if !en_curso().lock().unwrap().contains_key(id) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let salida = ver_salida_en(&carpeta, id);
+        assert_eq!(salida["ultima_ejecucion"]["estado"], "ok");
+        let texto = salida["salida"].as_str().unwrap();
+        assert!(texto.contains("hola"));
+        assert!(texto.contains(&carpeta.file_name().unwrap().to_string_lossy().to_string()),
+                "cwd = carpeta de scripts: {texto}");
     }
 
     #[tokio::test]

@@ -54,12 +54,19 @@ pub fn parsear_ps(salida: &str) -> Vec<Contenedor> {
 /// Contenedores del demonio local. Error claro si el CLI no está
 /// o el demonio no responde (Docker parado, sin permisos…).
 pub fn listar() -> Result<Vec<Contenedor>, String> {
-    let salida = std::process::Command::new("docker")
-        .args(["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar el comando docker: {e}"))?;
-    if !salida.status.success() {
-        let detalle = String::from_utf8_lossy(&salida.stderr);
+    let mut comando = std::process::Command::new("docker");
+    comando.args(["ps", "-a", "--no-trunc", "--format", "{{json .}}"]);
+    // Timeout duro de 8 s: un docker colgado (demonio que no
+    // contesta) no puede congelar el ciclo de 10 s.
+    let (ok, salida, errores) =
+        crate::ejecutar_con_limite_completo(comando, 8, 8 * 1024 * 1024)
+            .map_err(|e| if e.contains("os error 2") {
+                "Docker no está instalado en este servidor (no se encuentra el comando docker).".to_string()
+            } else {
+                format!("Docker no responde: {e}")
+            })?;
+    if !ok {
+        let detalle = String::from_utf8_lossy(&errores);
         let primera = detalle.lines().next().unwrap_or("").trim();
         return Err(if primera.is_empty() {
             "Docker no responde. ¿Está el demonio en marcha?".to_string()
@@ -67,7 +74,7 @@ pub fn listar() -> Result<Vec<Contenedor>, String> {
             format!("Docker no responde: {primera}")
         });
     }
-    Ok(parsear_ps(&String::from_utf8_lossy(&salida.stdout)))
+    Ok(parsear_ps(&String::from_utf8_lossy(&salida)))
 }
 
 /// Nombres seleccionados en la configuración de la aplicación
