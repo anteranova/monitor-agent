@@ -321,6 +321,8 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
             };
             puntos.push(json!({
                 "id": punto_id,
+                "mostrar_lista": punto_cfg.get("mostrar_lista")
+                    .and_then(|v| v.as_bool()).unwrap_or(false),
                 "valor": valor,
                 "estado": estado_final,
                 "alerta_nivel": alerta_nivel,
