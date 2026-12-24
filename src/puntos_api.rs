@@ -157,11 +157,16 @@ fn apache(comunes: &Value) -> Result<Value, String> {
 }
 
 /// HAProxy stats CSV: una fila por frontend/backend/servidor.
+/// Se parsea por el nombre de columna de la cabecera (# pxname,...),
+/// no por posición: hrsp_5xx es la columna 43 y rtime la 60, y las
+/// posiciones fijas ya nos dieron un 3xx disfrazado de 5xx.
 fn haproxy(comunes: &Value) -> Result<Value, String> {
     let url = texto(comunes, "url", "http://127.0.0.1:8404/stats;csv");
     let usuario = texto(comunes, "usuario", "");
     let clave = texto(comunes, "clave", "");
     let cuerpo = http_get(&url, &usuario, &clave, "HAProxy")?;
+    let mut columnas: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut sesiones = 0.0;
     let mut cola = 0.0;
     let mut caidos = 0.0;
@@ -171,23 +176,32 @@ fn haproxy(comunes: &Value) -> Result<Value, String> {
     let mut filas = 0;
     for linea in cuerpo.lines() {
         let linea = linea.trim().trim_start_matches('#').trim();
-        if linea.is_empty() || linea.starts_with("pxname") { continue; }
+        if linea.is_empty() { continue; }
         let campos: Vec<&str> = linea.split(',').collect();
-        if campos.len() < 50 { continue; }
+        if campos.first().map(|c| c.trim()) == Some("pxname") {
+            for (i, nombre) in campos.iter().enumerate() {
+                columnas.insert(nombre.trim().to_string(), i);
+            }
+            continue;
+        }
+        if columnas.is_empty() || campos.len() < 20 { continue; }
         filas += 1;
-        let svname = campos[1];
-        let num = |i: usize| campos.get(i)
-            .and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
-        if svname == "BACKEND" {
-            cola += num(2);          // qcur
-            sesiones += num(4);      // scur
-            errores_conexion += num(13); // econ
-            cinco_xx += num(41);     // hrsp_5xx
-            let rtime = num(59); // rtime
-            if rtime > 0.0 { tiempos.push(rtime); }
-        } else if svname != "FRONTEND" {
-            let estado = campos.get(17).map(|v| v.trim()).unwrap_or("");
-            if estado.starts_with("DOWN") { caidos += 1.0; }
+        let campo = |nombre: &str| columnas.get(nombre)
+            .and_then(|i| campos.get(*i)).map(|v| v.trim()).unwrap_or("");
+        let num = |nombre: &str| campo(nombre).parse::<f64>().unwrap_or(0.0);
+        match campo("svname") {
+            "BACKEND" => {
+                cola += num("qcur");
+                sesiones += num("scur");
+                errores_conexion += num("econ");
+                cinco_xx += num("hrsp_5xx");
+                let rtime = num("rtime");
+                if rtime > 0.0 { tiempos.push(rtime); }
+            }
+            "FRONTEND" => {}
+            _ => {
+                if campo("status").starts_with("DOWN") { caidos += 1.0; }
+            }
         }
     }
     if filas == 0 {
@@ -227,15 +241,38 @@ fn redis(comunes: &Value) -> Result<Value, String> {
     comando.push_str("*1\r\n$4\r\nINFO\r\n");
     flujo.write_all(comando.as_bytes())
         .map_err(|e| format!("no se pudo pedir INFO a Redis: {e}"))?;
-    let mut respuesta = Vec::new();
-    flujo.take(1024 * 1024).read_to_end(&mut respuesta)
-        .map_err(|e| format!("no se pudo leer la respuesta de Redis: {e}"))?;
-    let respuesta = String::from_utf8_lossy(&respuesta).to_string();
-    if respuesta.contains("NOAUTH") || respuesta.contains("WRONGPASS")
-        || respuesta.contains("-ERR") {
+    // Redis no cierra la conexión tras INFO: hay que leer el bulk
+    // string RESP por su longitud, no hasta el cierre (eso agotaba
+    // la espera de 3 s y el punto salía siempre en error).
+    use std::io::BufRead;
+    let mut lector = std::io::BufReader::new(&flujo);
+    let mut linea = String::new();
+    let leer_linea = |lector: &mut std::io::BufReader<&TcpStream>,
+                      linea: &mut String| -> Result<(), String> {
+        linea.clear();
+        lector.read_line(linea)
+            .map_err(|e| format!("no se pudo leer la respuesta de Redis: {e}"))?;
+        Ok(())
+    };
+    leer_linea(&mut lector, &mut linea)?;
+    if linea.starts_with('+') {
+        // +OK del AUTH: la respuesta de INFO viene detrás.
+        leer_linea(&mut lector, &mut linea)?;
+    }
+    if linea.starts_with('-') {
         return Err("sin activar: Redis rechazó la autenticación; \
                     comprueba la contraseña".into());
     }
+    let longitud: usize = linea.trim().strip_prefix('$')
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| "sin activar: Redis no devolvió INFO".to_string())?;
+    if longitud > 1024 * 1024 {
+        return Err("sin activar: Redis no devolvió INFO".into());
+    }
+    let mut datos = vec![0u8; longitud + 2];
+    lector.read_exact(&mut datos)
+        .map_err(|e| format!("no se pudo leer la respuesta de Redis: {e}"))?;
+    let respuesta = String::from_utf8_lossy(&datos[..longitud]).to_string();
     let mut campos: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for linea in respuesta.lines() {
@@ -378,13 +415,18 @@ mod pruebas {
             let (mut flujo, _) = escucha.accept().unwrap();
             let mut buf = [0u8; 1024];
             let _ = flujo.read(&mut buf);
+            // Cabecera y posiciones reales de HAProxy: hrsp_5xx es la
+            // columna 43 (la 41 es hrsp_3xx) y rtime la 60 (la 59 es
+            // ctime). Los valores trampa en 41/59 no deben salir.
+            let cabecera = "pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,comp_in,comp_out,comp_byp,comp_rsp,lastsess,last_chk,last_agt,qtime,ctime,rtime,ttime,";
             let fila = |sv: &str, estado: &str| {
                 let mut c = vec!["0"; 62];
                 c[0] = "web"; c[1] = sv; c[2] = "3"; c[4] = "40";
-                c[13] = "2"; c[17] = estado; c[41] = "5"; c[59] = "120";
+                c[13] = "2"; c[17] = estado;
+                c[41] = "999"; c[43] = "5"; c[59] = "888"; c[60] = "120";
                 c.join(",")
             };
-            let cuerpo = format!("# pxname,svname\n{}\n{}\n{}\n",
+            let cuerpo = format!("# {cabecera}\n{}\n{}\n{}\n",
                 fila("BACKEND", "UP"), fila("srv1", "UP"),
                 fila("srv2", "DOWN"));
             let _ = flujo.write_all(format!(
@@ -398,5 +440,81 @@ mod pruebas {
         assert_eq!(r["servidores_caidos"], json!(1.0));
         assert_eq!(r["respuestas_5xx_min"], json!(5.0));
         assert_eq!(r["tiempo_respuesta"], json!(120.0));
+    }
+
+    #[test]
+    fn apache_parsea_server_status() {
+        let escucha = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut flujo, _) = escucha.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = flujo.read(&mut buf);
+            let cuerpo = "localhost\nServerUptimeSeconds: 12345\nTotal Accesses: 9876\nTotal kBytes: 2048\nBusyWorkers: 4\nIdleWorkers: 46\nScoreboard: ____W___\n";
+            let _ = flujo.write_all(format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{cuerpo}",
+                cuerpo.len()).as_bytes());
+        });
+        let comunes = json!({"url": format!("http://127.0.0.1:{puerto}/server-status?auto")});
+        let r = apache(&comunes).unwrap();
+        assert_eq!(r["trabajadores_ocupados"], json!(4.0));
+        assert_eq!(r["trabajadores_libres"], json!(46.0));
+        assert_eq!(r["peticiones_min"], json!(9876.0));
+        assert_eq!(r["trafico_min"], json!(2048.0 * 1024.0));
+    }
+
+    #[test]
+    fn rabbitmq_suma_colas_y_nodo() {
+        let escucha = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut flujo, _) = escucha.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = flujo.read(&mut buf).unwrap_or(0);
+                let peticion = String::from_utf8_lossy(&buf[..n]).to_string();
+                let cuerpo = if peticion.contains("/api/overview") {
+                    r#"{"object_totals":{"connections":3,"channels":5},"message_stats":{"publish_details":{"rate":1.5},"deliver_get_details":{"rate":2.5}}}"#
+                } else if peticion.contains("/api/queues") {
+                    r#"[{"messages_ready":10,"messages_unacknowledged":2,"consumers":1},{"messages_ready":5,"messages_unacknowledged":1,"consumers":2}]"#
+                } else {
+                    r#"[{"mem_used":123456,"mem_alarm":false,"disk_free_alarm":true}]"#
+                };
+                let _ = flujo.write_all(format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{cuerpo}",
+                    cuerpo.len()).as_bytes());
+            }
+        });
+        let comunes = json!({"url": format!("http://127.0.0.1:{puerto}")});
+        let r = rabbitmq(&comunes).unwrap();
+        assert_eq!(r["conexiones"], json!(3.0));
+        assert_eq!(r["mensajes_en_cola"], json!(15.0));
+        assert_eq!(r["mensajes_sin_confirmar"], json!(3.0));
+        assert_eq!(r["consumidores"], json!(3.0));
+        assert_eq!(r["publicacion_seg"], json!(1.5));
+        assert_eq!(r["entrega_seg"], json!(2.5));
+        assert_eq!(r["alarma_memoria"], json!(0.0));
+        assert_eq!(r["alarma_disco"], json!(1.0));
+    }
+
+    #[test]
+    fn redis_info_con_conexion_abierta() {
+        // Redis real no cierra la conexión tras INFO: responde un
+        // bulk string RESP y espera más comandos.
+        let escucha = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = escucha.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut flujo, _) = escucha.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = flujo.read(&mut buf);
+            let info = "# Clients\r\nconnected_clients:7\r\n# Memory\r\nused_memory:1048576\r\nmaxmemory:0\r\n# Stats\r\ninstantaneous_ops_per_sec:42\r\nkeyspace_hits:90\r\nkeyspace_misses:10\r\nexpired_keys:3\r\nrejected_connections:1\r\n# Replication\r\nrole:master\r\nconnected_slaves:2\r\n";
+            let _ = flujo.write_all(format!("${}\r\n{}\r\n", info.len(), info).as_bytes());
+            std::thread::sleep(std::time::Duration::from_secs(6));
+        });
+        let comunes = json!({"host": "127.0.0.1", "puerto": puerto});
+        let r = redis(&comunes).unwrap();
+        assert_eq!(r["clientes_conectados"], json!(7.0));
+        assert_eq!(r["aciertos_cache"], json!(90.0));
+        assert_eq!(r["rol"], json!("principal"));
     }
 }
