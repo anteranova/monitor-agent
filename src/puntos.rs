@@ -195,8 +195,18 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
                         if valores_pg.is_none() {
                             let recurso = cfg.get("recurso_bd_id")
                                 .and_then(|v| v.as_str());
-                            valores_pg = Some(
-                                crate::bd::puntos_postgresql(bd, recurso));
+                            // El cliente síncrono de PostgreSQL hace
+                            // block_on por dentro: dentro del runtime
+                            // del ciclo panica («Cannot start a runtime
+                            // from within a runtime»). Se recoge en un
+                            // hilo propio con su conexión SQLite.
+                            let recurso_hilo = recurso.map(|r| r.to_string());
+                            valores_pg = Some(std::thread::spawn(move || {
+                                let bd_hilo = crate::abrir_bd();
+                                crate::bd::puntos_postgresql(
+                                    &bd_hilo, recurso_hilo.as_deref())
+                            }).join().unwrap_or_else(|_| Err(
+                                "la recogida de puntos se interrumpió".into())));
                         }
                         match valores_pg.as_ref().unwrap() {
                             Ok(mapa) => Ok(mapa.get(punto_id.as_str())
