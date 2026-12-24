@@ -167,6 +167,7 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
             .and_then(|v| v.as_str()).unwrap_or("");
         // Recogida por fuente: PostgreSQL en una sola conexión.
         let mut valores_pg: Option<Result<Value, String>> = None;
+        let mut valores_api: Option<Result<Value, String>> = None;
         let mut puntos = Vec::new();
         for (punto_id, punto_cfg) in activos {
             let clave = format!("{}:{punto_id}", app.id);
@@ -209,6 +210,25 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
                                 "la recogida de puntos se interrumpió".into())));
                         }
                         match valores_pg.as_ref().unwrap() {
+                            Ok(mapa) => Ok(mapa.get(punto_id.as_str())
+                                .cloned().unwrap_or(Value::Null)),
+                            Err(e) => Err(e.clone()),
+                        }
+                    }
+                    "api" => {
+                        if valores_api.is_none() {
+                            let comunes = cfg.get("parametros_comunes")
+                                .cloned().unwrap_or(json!({}));
+                            let id_hilo = aplicacion_id.to_string();
+                            // Red local con espera corta, en hilo
+                            // propio para no bloquear el ciclo si un
+                            // endpoint tarda.
+                            valores_api = Some(std::thread::spawn(move || {
+                                crate::puntos_api::recoger(&id_hilo, &comunes)
+                            }).join().unwrap_or_else(|_| Err(
+                                "la recogida de puntos se interrumpió".into())));
+                        }
+                        match valores_api.as_ref().unwrap() {
                             Ok(mapa) => Ok(mapa.get(punto_id.as_str())
                                 .cloned().unwrap_or(Value::Null)),
                             Err(e) => Err(e.clone()),
