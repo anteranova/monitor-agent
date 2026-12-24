@@ -11,6 +11,7 @@ mod docker;
 mod pm2;
 mod puntos;
 mod puntos_api;
+mod puntos_extra;
 mod herramientas;
 mod log;
 mod logs;

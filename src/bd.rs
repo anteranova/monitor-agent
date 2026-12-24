@@ -5265,3 +5265,184 @@ pub fn puntos_postgresql(bd: &rusqlite::Connection,
         "tamano_bases": tamano,
     }))
 }
+
+/// Recurso guardado del tipo pedido (o el indicado por id).
+fn recurso_guardado(bd: &rusqlite::Connection, recurso_id: Option<&str>,
+                    tipo: &str, nombre_tipo: &str)
+    -> Result<ConexionBd, String>
+{
+    use rusqlite::OptionalExtension;
+    asegurar_tabla_recursos(bd)?;
+    let fila = match recurso_id.filter(|r| !r.trim().is_empty()) {
+        Some(id) => bd.query_row(
+            "SELECT nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta \
+             FROM recursos_bd WHERE id=?1 AND tipo=?2",
+            rusqlite::params![id, tipo],
+            |f| Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                    f.get::<_, String>(2)?, f.get::<_, Option<i64>>(3)?,
+                    f.get::<_, String>(4)?, f.get::<_, String>(5)?,
+                    f.get::<_, String>(6)?, f.get::<_, String>(7)?)),
+        ).optional().map_err(|e| format!("no se pudo leer el recurso: {e}"))?,
+        None => bd.query_row(
+            "SELECT nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta \
+             FROM recursos_bd WHERE tipo=?1 ORDER BY nombre, id LIMIT 1",
+            rusqlite::params![tipo],
+            |f| Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                    f.get::<_, String>(2)?, f.get::<_, Option<i64>>(3)?,
+                    f.get::<_, String>(4)?, f.get::<_, String>(5)?,
+                    f.get::<_, String>(6)?, f.get::<_, String>(7)?)),
+        ).optional().map_err(|e| format!("no se pudo leer el recurso: {e}"))?,
+    };
+    let (nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta) =
+        fila.ok_or_else(|| format!(
+            "sin activar: no hay ningún recurso {nombre_tipo} en este \
+             servidor. Añade la conexión como recurso para monitorizar \
+             estos puntos."))?;
+    let conexion = ConexionBd {
+        tipo, nombre, host,
+        puerto: puerto.and_then(|p| u16::try_from(p).ok()),
+        usuario, contrasena, base_datos, ruta,
+    };
+    conexion.validar()?;
+    Ok(conexion)
+}
+
+/// Puntos de MySQL/MariaDB desde SHOW GLOBAL STATUS/VARIABLES.
+fn puntos_mysql(conexion: &ConexionBd) -> Result<Value, String> {
+    use mysql::prelude::Queryable;
+    let mut conn = conectar_mysql(conexion)
+        .map_err(|e| limpiar_error(e, &conexion.contrasena))?;
+    let mut estado: std::collections::HashMap<String, f64> =
+        std::collections::HashMap::new();
+    let filas: Vec<(String, String)> = conn.query("SHOW GLOBAL STATUS")
+        .map_err(|e| limpiar_error(format!("MySQL: {e}"), &conexion.contrasena))?;
+    for (clave, valor) in filas {
+        if let Ok(v) = valor.parse::<f64>() {
+            estado.insert(clave, v);
+        }
+    }
+    let mut variables: std::collections::HashMap<String, f64> =
+        std::collections::HashMap::new();
+    let filas: Vec<(String, String)> = conn.query(
+        "SHOW GLOBAL VARIABLES WHERE Variable_name IN \
+         ('max_connections','innodb_buffer_pool_size')")
+        .unwrap_or_default();
+    for (clave, valor) in filas {
+        if let Ok(v) = valor.parse::<f64>() {
+            variables.insert(clave, v);
+        }
+    }
+    let de = |k: &str| estado.get(k).copied();
+    let valor = |v: Option<f64>| v.map(|x| json!(x)).unwrap_or(Value::Null);
+    let totales = de("Threads_connected").unwrap_or(0.0);
+    let maximo = variables.get("max_connections").copied().unwrap_or(0.0);
+    let paginas_datos = de("Innodb_buffer_pool_pages_data").unwrap_or(0.0);
+    let paginas_total = de("Innodb_buffer_pool_pages_total").unwrap_or(0.0);
+    Ok(json!({
+        "conexiones_activas": valor(de("Threads_running")),
+        "conexiones_totales": valor(de("Threads_connected")),
+        "uso_conexiones": if maximo > 0.0 {
+            json!((totales * 1000.0 / maximo).round() / 10.0)
+        } else { Value::Null },
+        "consultas_min": valor(de("Questions")),
+        "consultas_lentas_min": valor(de("Slow_queries")),
+        "esperas_bloqueo": valor(de("Innodb_row_lock_current_waits")),
+        "uso_buffer_pool": if paginas_total > 0.0 {
+            json!((paginas_datos * 1000.0 / paginas_total).round() / 10.0)
+        } else { Value::Null },
+        "conexiones_abortadas_min": valor(de("Aborted_connects")),
+    }))
+}
+
+/// Puntos de SQL Server y su Agente (DMV y msdb).
+async fn puntos_sqlserver_async(conexion: &ConexionBd, agente: bool)
+    -> Result<Value, String>
+{
+    let mut cliente = conectar_sqlserver(conexion).await
+        .map_err(|e| limpiar_error(e, &conexion.contrasena))?;
+    if agente {
+        let filas = consultar_sqlserver(&mut cliente,
+            "SELECT \
+             (SELECT COUNT(*) FROM msdb.dbo.sysjobhistory h \
+              WHERE h.step_id = 0 AND h.run_status = 0 \
+              AND msdb.dbo.agent_datetime(h.run_date, h.run_time) \
+                  >= DATEADD(hour, -24, GETDATE())), \
+             (SELECT COUNT(*) FROM msdb.dbo.sysjobactivity a \
+              WHERE a.start_execution_date IS NOT NULL \
+              AND a.stop_execution_date IS NULL \
+              AND a.session_id = (SELECT MAX(session_id) \
+                                  FROM msdb.dbo.syssessions)), \
+             (SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE enabled = 1)",
+            &[]).await
+            .map_err(|e| limpiar_error(e, &conexion.contrasena))?;
+        let fila = filas.first()
+            .ok_or_else(|| "SQL Server no devolvió datos del Agente".to_string())?;
+        let v = |i: usize| fila.get::<i32, _>(i)
+            .map(|x| json!(x)).unwrap_or(Value::Null);
+        return Ok(json!({
+            "trabajos_fallidos_24h": v(0),
+            "trabajos_en_ejecucion": v(1),
+            "trabajos_habilitados": v(2),
+        }));
+    }
+    let filas = consultar_sqlserver(&mut cliente,
+        "SELECT \
+         (SELECT COUNT(*) FROM sys.dm_exec_requests \
+          WHERE session_id > 50 AND session_id <> @@SPID), \
+         (SELECT COUNT(*) FROM sys.dm_exec_sessions \
+          WHERE is_user_process = 1), \
+         (SELECT COUNT(*) FROM sys.dm_os_waiting_tasks \
+          WHERE blocking_session_id IS NOT NULL), \
+         (SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters \
+          WHERE counter_name = 'Buffer cache hit ratio'), \
+         (SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters \
+          WHERE counter_name = 'Buffer cache hit ratio base'), \
+         (SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters \
+          WHERE counter_name = 'Page life expectancy'), \
+         (SELECT physical_memory_in_use_kb / 1024.0 \
+          FROM sys.dm_os_process_memory)",
+        &[]).await
+        .map_err(|e| limpiar_error(e, &conexion.contrasena))?;
+    let fila = filas.first()
+        .ok_or_else(|| "SQL Server no devolvió datos".to_string())?;
+    let entero = |i: usize| fila.get::<i32, _>(i).map(|x| x as f64);
+    let largo = |i: usize| fila.get::<i64, _>(i).map(|x| x as f64)
+        .or_else(|| entero(i));
+    let valor = |v: Option<f64>| v.map(|x| json!(x)).unwrap_or(Value::Null);
+    let (aciertos, base) = (largo(3).unwrap_or(0.0), largo(4).unwrap_or(0.0));
+    Ok(json!({
+        "sesiones_activas": valor(entero(0)),
+        "sesiones_totales": valor(entero(1)),
+        "sesiones_bloqueadas": valor(entero(2)),
+        "cache_aciertos": if base > 0.0 {
+            json!((aciertos * 1000.0 / base).round() / 10.0)
+        } else { Value::Null },
+        "esperanza_vida_pagina": valor(largo(5)),
+        "memoria_usada": valor(fila.get::<f64, _>(6)
+            .map(|mb| mb * 1_048_576.0)),
+    }))
+}
+
+/// Puntos por consultas de MySQL, MariaDB, SQL Server y su Agente,
+/// reutilizando el recurso de base de datos guardado en el agente.
+pub fn puntos_bd(bd: &rusqlite::Connection, recurso_id: Option<&str>,
+                 aplicacion_id: &str) -> Result<Value, String>
+{
+    match aplicacion_id {
+        "mysql" | "mariadb" => {
+            let conexion = recurso_guardado(bd, recurso_id, "mysql",
+                                            "MySQL/MariaDB")?;
+            puntos_mysql(&conexion)
+        }
+        "sqlserver" | "sqlserver-agent" => {
+            let conexion = recurso_guardado(bd, recurso_id, "sqlserver",
+                                            "SQL Server")?;
+            let agente = aplicacion_id == "sqlserver-agent";
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all().build()
+                .map_err(|e| format!("no se pudo preparar la conexión: {e}"))?;
+            runtime.block_on(puntos_sqlserver_async(&conexion, agente))
+        }
+        _ => Err("sin activar: este punto aún no se recoge en el agente".into()),
+    }
+}

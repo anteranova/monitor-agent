@@ -192,7 +192,7 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
                 let fuente = punto_cfg.get("fuente")
                     .and_then(|v| v.as_str()).unwrap_or("");
                 let recogido: Result<Value, String> = match fuente {
-                    "consulta" if aplicacion_id == "postgresql" => {
+                    "consulta" => {
                         if valores_pg.is_none() {
                             let recurso = cfg.get("recurso_bd_id")
                                 .and_then(|v| v.as_str());
@@ -202,10 +202,17 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
                             // from within a runtime»). Se recoge en un
                             // hilo propio con su conexión SQLite.
                             let recurso_hilo = recurso.map(|r| r.to_string());
+                            let id_hilo = aplicacion_id.to_string();
                             valores_pg = Some(std::thread::spawn(move || {
                                 let bd_hilo = crate::abrir_bd();
-                                crate::bd::puntos_postgresql(
-                                    &bd_hilo, recurso_hilo.as_deref())
+                                if id_hilo == "postgresql" {
+                                    crate::bd::puntos_postgresql(
+                                        &bd_hilo, recurso_hilo.as_deref())
+                                } else {
+                                    crate::bd::puntos_bd(
+                                        &bd_hilo, recurso_hilo.as_deref(),
+                                        &id_hilo)
+                                }
                             }).join().unwrap_or_else(|_| Err(
                                 "la recogida de puntos se interrumpió".into())));
                         }
@@ -215,7 +222,7 @@ pub fn estado_para_centro(bd: &rusqlite::Connection,
                             Err(e) => Err(e.clone()),
                         }
                     }
-                    "api" => {
+                    "api" | "cli" => {
                         if valores_api.is_none() {
                             let comunes = cfg.get("parametros_comunes")
                                 .cloned().unwrap_or(json!({}));

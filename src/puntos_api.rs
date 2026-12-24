@@ -10,20 +10,20 @@ use std::time::Duration;
 
 const ESPERA: Duration = Duration::from_secs(3);
 
-fn texto(comunes: &Value, id: &str, defecto: &str) -> String {
+pub(crate) fn texto(comunes: &Value, id: &str, defecto: &str) -> String {
     comunes.get(id).and_then(|v| v.as_str())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| defecto.to_string())
 }
 
-fn numero(comunes: &Value, id: &str, defecto: f64) -> f64 {
+pub(crate) fn numero(comunes: &Value, id: &str, defecto: f64) -> f64 {
     comunes.get(id).and_then(|v| v.as_f64()).unwrap_or(defecto)
 }
 
 /// GET HTTP sencillo (solo http://, pensado para endpoints locales).
 /// Devuelve el cuerpo; los errores explican qué falta activar.
-fn http_get(url: &str, usuario: &str, clave: &str,
+pub(crate) fn http_get(url: &str, usuario: &str, clave: &str,
             que: &str) -> Result<String, String> {
     let resto = url.strip_prefix("http://").ok_or_else(|| format!(
         "sin activar: la URL de {que} debe ser http:// (endpoint local)"))?;
@@ -69,11 +69,11 @@ fn http_get(url: &str, usuario: &str, clave: &str,
     Ok(cuerpo.to_string())
 }
 
-fn mapa() -> Map<String, Value> {
+pub(crate) fn mapa() -> Map<String, Value> {
     Map::new()
 }
 
-fn poner(m: &mut Map<String, Value>, id: &str, valor: Option<f64>) {
+pub(crate) fn poner(m: &mut Map<String, Value>, id: &str, valor: Option<f64>) {
     m.insert(id.to_string(),
              valor.map(|v| json!(v)).unwrap_or(Value::Null));
 }
@@ -374,7 +374,7 @@ pub fn recoger(aplicacion_id: &str, comunes: &Value)
         "haproxy" => haproxy(comunes),
         "redis" => redis(comunes),
         "rabbitmq" => rabbitmq(comunes),
-        _ => Err("sin activar: este punto aún no se recoge en el agente".into()),
+        otro => crate::puntos_extra::recoger(otro, comunes),
     }
 }
 
