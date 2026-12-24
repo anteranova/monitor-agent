@@ -9,6 +9,7 @@ mod comprobaciones;
 mod conexion_remota;
 mod docker;
 mod pm2;
+mod puntos;
 mod herramientas;
 mod logs;
 mod ssh;
@@ -2737,6 +2738,33 @@ async fn procesar_comando(cfg: &Config,
                 let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
             }
         }
+        Some("guardar_puntos_aplicacion") => {
+            // Task: guarda la configuración de puntos de una
+            // aplicación monitorizada en su JSON local.
+            if let Some(task_id) = comando.get("task_id").and_then(|t| t.as_str()) {
+                let id = comando.get("aplicacion_instancia_id")
+                    .and_then(|v| v.as_str()).unwrap_or("");
+                let puntos = comando.get("puntos").cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let mut ok = false;
+                for app in aplicaciones_guardadas.iter_mut() {
+                    if app.id == id {
+                        if !app.configuracion.is_object() {
+                            app.configuracion = serde_json::json!({});
+                        }
+                        app.configuracion["puntos"] = puntos.clone();
+                        ok = guardar_aplicacion(bd, app);
+                    }
+                }
+                let resultado = if ok {
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false,
+                        "error": "no se encontró la aplicación en el agente"})
+                };
+                let _ = salida.send(serde_json::json!({"tipo": "task_respuesta", "task_id": task_id, "resultado": resultado}));
+            }
+        }
         Some("importar_monitorizados") => {
             // Task: migración desde el centro; upsert por id,
             // conservando los ids que traiga cada monitorizado.
@@ -3379,6 +3407,10 @@ async fn enviar_metricas(salida: &tokio::sync::mpsc::UnboundedSender<serde_json:
     // estado resumido (y el resultado acotado de la query), nunca
     // destino, cabeceras, cuerpo ni la query.
     cuerpo["comprobaciones"] = comprobaciones::estado_para_centro();
+    // Puntos de monitorización por aplicación: valores y estado de
+    // los puntos activos, recogidos en este agente.
+    cuerpo["puntos_aplicaciones"] =
+        puntos::estado_para_centro(bd, aplicaciones_guardadas);
     if salida.send(cuerpo).is_ok() {
         println!("{fecha} CPU {cpu:.1}% RAM {ram:.1}% Disco {disco:.1}% ({} discos)", lista_discos.len());
     }

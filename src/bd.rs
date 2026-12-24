@@ -5180,3 +5180,88 @@ mod tests {
         let _ = std::fs::remove_file(&ruta);
     }
 }
+
+/// Métricas de los puntos de monitorización de PostgreSQL: una sola
+/// conexión de solo lectura reutilizando el recurso guardado (el
+/// indicado o el primer recurso PostgreSQL). Devuelve un objeto
+/// punto_id -> valor (número o null si no aplica, p. ej. lag sin
+/// réplicas). Los contadores acumulados (deadlocks) viajan crudos;
+/// la tasa la calcula el marco de puntos.
+pub fn puntos_postgresql(bd: &rusqlite::Connection,
+                         recurso_id: Option<&str>)
+    -> Result<Value, String>
+{
+    use rusqlite::OptionalExtension;
+    asegurar_tabla_recursos(bd)?;
+    let fila = match recurso_id.filter(|r| !r.trim().is_empty()) {
+        Some(id) => bd.query_row(
+            "SELECT nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta \
+             FROM recursos_bd WHERE id=?1 AND tipo='postgresql'",
+            rusqlite::params![id],
+            |f| Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                    f.get::<_, String>(2)?, f.get::<_, Option<i64>>(3)?,
+                    f.get::<_, String>(4)?, f.get::<_, String>(5)?,
+                    f.get::<_, String>(6)?, f.get::<_, String>(7)?)),
+        ).optional().map_err(|e| format!("no se pudo leer el recurso: {e}"))?,
+        None => bd.query_row(
+            "SELECT nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta \
+             FROM recursos_bd WHERE tipo='postgresql' ORDER BY nombre, id LIMIT 1",
+            [],
+            |f| Ok((f.get::<_, String>(0)?, f.get::<_, String>(1)?,
+                    f.get::<_, String>(2)?, f.get::<_, Option<i64>>(3)?,
+                    f.get::<_, String>(4)?, f.get::<_, String>(5)?,
+                    f.get::<_, String>(6)?, f.get::<_, String>(7)?)),
+        ).optional().map_err(|e| format!("no se pudo leer el recurso: {e}"))?,
+    };
+    let (nombre, tipo, host, puerto, usuario, contrasena, base_datos, ruta) =
+        fila.ok_or_else(|| "sin activar: no hay ningún recurso PostgreSQL en este servidor. Añade la conexión como recurso para monitorizar estos puntos.".to_string())?;
+    let conexion = ConexionBd {
+        tipo, nombre, host,
+        puerto: puerto.and_then(|p| u16::try_from(p).ok()),
+        usuario, contrasena: contrasena.clone(), base_datos, ruta,
+    };
+    conexion.validar()?;
+    let mut cliente = conectar_postgresql(&conexion)
+        .map_err(|e| limpiar_error(e, &contrasena))?;
+    let fila = cliente.query_one(
+        "SELECT \
+         (SELECT count(*) FROM pg_stat_activity WHERE state='active' AND pid <> pg_backend_pid())::float8, \
+         (SELECT count(*) FROM pg_stat_activity)::float8, \
+         (SELECT setting::float8 FROM pg_settings WHERE name='max_connections'), \
+         (SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0)::float8, \
+         COALESCE((SELECT max(extract(epoch FROM now() - xact_start)) FROM pg_stat_activity WHERE state <> 'idle' AND xact_start IS NOT NULL), 0)::float8, \
+         COALESCE((SELECT max(extract(epoch FROM now() - query_start)) FROM pg_stat_activity WHERE state='active' AND pid <> pg_backend_pid()), 0)::float8, \
+         (SELECT CASE WHEN sum(blks_hit + blks_read) > 0 THEN 100.0 * sum(blks_hit) / sum(blks_hit + blks_read) ELSE 100 END FROM pg_stat_database)::float8, \
+         (SELECT COALESCE(sum(deadlocks),0) FROM pg_stat_database)::float8, \
+         (SELECT max(extract(epoch FROM replay_lag)) FROM pg_stat_replication)::float8, \
+         (SELECT COALESCE(sum(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)),0) FROM pg_replication_slots WHERE restart_lsn IS NOT NULL)::float8, \
+         (SELECT COALESCE(sum(n_dead_tup),0) FROM pg_stat_user_tables)::float8",
+        &[],
+    ).map_err(|e| limpiar_error(error_postgres(&e), &contrasena))?;
+    let v = |i: usize| fila.get::<_, Option<f64>>(i)
+        .map(|x| json!((x * 10.0).round() / 10.0)).unwrap_or(Value::Null);
+    let conexiones = v(1).as_f64().unwrap_or(0.0);
+    let maximo = v(2).as_f64().unwrap_or(0.0);
+    let uso = if maximo > 0.0 { (conexiones * 1000.0 / maximo).round() / 10.0 } else { 0.0 };
+    // Tamaño total: consulta aparte y opcional (puede faltar permiso
+    // sobre alguna base); si falla, el punto queda sin dato.
+    let tamano = cliente.query_one(
+        "SELECT COALESCE(sum(pg_database_size(datname)),0)::float8 \
+         FROM pg_database WHERE datistemplate = false", &[])
+        .ok().and_then(|f| f.get::<_, Option<f64>>(0))
+        .map(|x| json!(x)).unwrap_or(Value::Null);
+    Ok(json!({
+        "conexiones_activas": v(0),
+        "conexiones_totales": v(1),
+        "uso_conexiones": uso,
+        "sesiones_bloqueadas": v(3),
+        "transaccion_mas_larga": v(4),
+        "consulta_mas_larga": v(5),
+        "cache_aciertos": v(6),
+        "deadlocks": v(7),
+        "lag_replicas": v(8),
+        "wal_retenido": v(9),
+        "tuplas_muertas": v(10),
+        "tamano_bases": tamano,
+    }))
+}
