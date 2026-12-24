@@ -11,6 +11,7 @@ mod docker;
 mod pm2;
 mod puntos;
 mod herramientas;
+mod log;
 mod logs;
 mod ssh;
 mod scripts;
@@ -1590,6 +1591,7 @@ async fn ejecutar_agente() {
     // su monitorización cada 10 s y mantiene su escucha. Si dos
     // versiones corren a la vez, el centro detecta las dos conexiones
     // y prioriza la más alta para tasks y estado; esta no nota nada.
+    log::iniciar();
     registrar_ejecutables_conocidos();
     let servidor = std::env::var("FARANT_SERVIDOR").unwrap_or_else(|_| SERVIDOR_DEFECTO.into());
     // Timeouts siempre: si el centro se cae o se queda colgado, ningun
